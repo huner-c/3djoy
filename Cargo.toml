@@ -1,0 +1,9 @@
+[package]
+name = "joy3d"
+version = "0.1.0"
+edition = "2024"
+description = "Futuristic 3D Nintendo Switch Pro gamepad gyro visualizer for Windows"
+
+[dependencies]
+bevy = "0.20.1"
+hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
