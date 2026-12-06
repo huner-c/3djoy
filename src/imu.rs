@@ -12,11 +12,26 @@ pub const GYRO_SCALE_RAD_S: f32 = (936.0_f32 / 13371.0_f32).to_radians();
 /// Stationary gyro bias sampling duration.
 pub const CALIBRATION_DURATION_SECS: f32 = 1.0;
 
-/// Madgwick gradient-descent gain balancing quiet stationary pitch/roll lock with smooth gyro integration.
-pub const DEFAULT_BETA: f32 = 0.08;
+/// Default Mahony proportional gain for clean gravity alignment.
+pub const DEFAULT_KP: f32 = 1.2;
+
+/// Default Mahony integral gain for continuous in-flight gyro bias compensation.
+pub const DEFAULT_KI: f32 = 0.05;
 
 /// Maximum deviation from 1.0g where accelerometer gravity correction is trusted.
-pub const GRAVITY_GATE_TOLERANCE_G: f32 = 0.15;
+pub const GRAVITY_GATE_TOLERANCE_G: f32 = 0.12;
+
+/// Continuous stationary duration required before Zero-Velocity Update (ZUPT) adapts gyro bias.
+pub const ZUPT_HOLD_SECS: f32 = 0.5;
+
+/// Maximum unbiased gyro angular speed (rad/s) considered stationary for ZUPT.
+pub const ZUPT_GYRO_THRESHOLD_RAD_S: f32 = 0.025;
+
+/// Maximum deviation from 1.0g considered stationary for ZUPT.
+pub const ZUPT_ACCEL_TOLERANCE_G: f32 = 0.04;
+
+/// Exponential moving average smoothing factor for live ZUPT gyro bias adaptation.
+pub const ZUPT_EMA_ALPHA: f32 = 0.005;
 
 /// Origin of the active IMU scaling calibration parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,10 +207,23 @@ pub fn map_switch_imu_to_bevy(v: Vec3) -> Vec3 {
     Vec3::new(-v.y, v.z, -v.x)
 }
 
-/// Applies the user's recenter offset and optional 180-degree view flip.
+/// Extracts only the Y-axis yaw rotation from `q` via twist-swing decomposition.
+#[inline]
+pub fn extract_yaw_quat(q: Quat) -> Quat {
+    let yaw_twist = Quat::from_xyzw(0.0, q.y, 0.0, q.w);
+    if yaw_twist.length_squared() > 1e-12 {
+        yaw_twist.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Applies yaw-only recentering (preserving the true gravity horizon) and optional
+/// 180-degree view flip.
 #[inline]
 pub fn apply_recenter_and_flip(current: Quat, offset: Quat, flipped: bool) -> Quat {
-    let recentered = (offset.inverse() * current).normalize();
+    let yaw_offset = extract_yaw_quat(offset);
+    let recentered = (yaw_offset.inverse() * current).normalize();
     if flipped {
         (Quat::from_rotation_y(PI) * recentered).normalize()
     } else {
@@ -203,32 +231,37 @@ pub fn apply_recenter_and_flip(current: Quat, offset: Quat, flipped: bool) -> Qu
     }
 }
 
-/// 6-axis Madgwick AHRS filter operating directly in Bevy's right-handed Y-up frame
-/// (gravity reference direction `+Y`).
+/// Flight-grade 6-DOF Mahony PI AHRS filter operating in Bevy's right-handed Y-up frame
+/// (gravity reference direction `+Y`), using exact axis-angle quaternion exponential integration.
 #[derive(Debug, Clone)]
-pub struct MadgwickFilter {
+pub struct MahonyFilter {
     q: Quat,
-    beta: f32,
+    kp: f32,
+    ki: f32,
+    integral_err: Vec3,
     initialized_gravity: bool,
 }
 
-impl Default for MadgwickFilter {
+impl Default for MahonyFilter {
     fn default() -> Self {
-        Self::new(DEFAULT_BETA)
+        Self::new(DEFAULT_KP, DEFAULT_KI)
     }
 }
 
-impl MadgwickFilter {
-    pub fn new(beta: f32) -> Self {
+impl MahonyFilter {
+    pub fn new(kp: f32, ki: f32) -> Self {
         Self {
             q: Quat::IDENTITY,
-            beta,
+            kp,
+            ki,
+            integral_err: Vec3::ZERO,
             initialized_gravity: false,
         }
     }
 
     pub fn reset(&mut self) {
         self.q = Quat::IDENTITY;
+        self.integral_err = Vec3::ZERO;
         self.initialized_gravity = false;
     }
 
@@ -255,54 +288,23 @@ impl MadgwickFilter {
             return self.q;
         }
 
-        let (mut x, mut y, mut z, mut w) = (self.q.x, self.q.y, self.q.z, self.q.w);
-        let (gx, gy, gz) = (gyro_rad_s.x, gyro_rad_s.y, gyro_rad_s.z);
+        let mut omega_corr = gyro_rad_s + self.integral_err;
 
-        // Rate of change of orientation from gyroscope: 0.5 * q ⊗ (0, gx, gy, gz)
-        let mut dq_w = 0.5 * (-x * gx - y * gy - z * gz);
-        let mut dq_x = 0.5 * (w * gx + y * gz - z * gy);
-        let mut dq_y = 0.5 * (w * gy - x * gz + z * gx);
-        let mut dq_z = 0.5 * (w * gz + x * gy - y * gx);
-
-        // Gradient descent correction against measured gravity ONLY when accelerometer
-        // magnitude is close to 1g; during rapid shakes or linear motion, trust 100% pure gyro.
+        // Apply PI accelerometer gravity correction ONLY when |a| is close to 1g;
+        // during hard rotations or shakes, rely 100% on pure gyro integration.
         let accel_len = accel_len_sq.sqrt();
         if accel_len_sq > 1e-6 && (accel_len - 1.0).abs() < GRAVITY_GATE_TOLERANCE_G {
-            let inv_len = accel_len.recip();
-            let ax = accel_g.x * inv_len;
-            let ay = accel_g.y * inv_len;
-            let az = accel_g.z * inv_len;
+            let a_meas = accel_g / accel_len;
+            let v_est = self.q.conjugate() * Vec3::Y;
+            let err = a_meas.cross(v_est);
 
-            // Objective f(q) = q* ⊗ (0, 0, 1, 0) ⊗ q - a
-            let fx = 2.0 * (x * y + w * z) - ax;
-            let fy = 1.0 - 2.0 * (x * x + z * z) - ay;
-            let fz = 2.0 * (y * z - w * x) - az;
-
-            // Gradient s = J^T * f
-            let sw = 2.0 * z * fx - 2.0 * x * fz;
-            let sx = 2.0 * y * fx - 4.0 * x * fy - 2.0 * w * fz;
-            let sy = 2.0 * x * fx + 2.0 * z * fz;
-            let sz = 2.0 * w * fx - 4.0 * z * fy + 2.0 * y * fz;
-
-            let s_norm_sq = sw * sw + sx * sx + sy * sy + sz * sz;
-            if s_norm_sq > 1e-12 {
-                let s_inv = s_norm_sq.sqrt().recip();
-                dq_w -= self.beta * sw * s_inv;
-                dq_x -= self.beta * sx * s_inv;
-                dq_y -= self.beta * sy * s_inv;
-                dq_z -= self.beta * sz * s_inv;
-            }
+            self.integral_err =
+                (self.integral_err + err * (self.ki * dt)).clamp(Vec3::splat(-0.5), Vec3::splat(0.5));
+            omega_corr = gyro_rad_s + self.kp * err + self.integral_err;
         }
 
-        w += dq_w * dt;
-        x += dq_x * dt;
-        y += dq_y * dt;
-        z += dq_z * dt;
-
-        let q_next = Quat::from_xyzw(x, y, z, w);
-        if q_next.length_squared() > 1e-12 {
-            self.q = q_next.normalize();
-        }
+        // Exact axis-angle exponential quaternion integration: q_{k+1} = q_k * exp(0.5 * omega * dt)
+        self.q = (self.q * Quat::from_scaled_axis(omega_corr * dt)).normalize();
         self.q
     }
 }
@@ -341,15 +343,16 @@ pub struct ImuStepResult {
 }
 
 /// Stateful IMU processor handling Switch->Bevy axis mapping, stationary gyro bias
-/// calibration (~1 s), and 6-axis Madgwick fusion.
+/// calibration (~1 s), live ZUPT drift tracking, and 6-DOF Mahony fusion.
 pub struct ImuProcessor {
-    filter: MadgwickFilter,
+    filter: MahonyFilter,
     calibration: ImuCalibration,
     gyro_scale: f32,
     gyro_bias: Vec3,
     bias_sum: Vec3,
     bias_samples: u32,
     calibration_start: Option<Instant>,
+    stationary_secs: f32,
 }
 
 impl Default for ImuProcessor {
@@ -365,13 +368,14 @@ impl ImuProcessor {
 
     pub fn with_config(calibration: ImuCalibration, gyro_scale: f32) -> Self {
         let mut proc = Self {
-            filter: MadgwickFilter::default(),
+            filter: MahonyFilter::default(),
             calibration,
             gyro_scale,
             gyro_bias: Vec3::ZERO,
             bias_sum: Vec3::ZERO,
             bias_samples: 0,
             calibration_start: None,
+            stationary_secs: 0.0,
         };
         proc.start_calibration_at(Instant::now());
         proc
@@ -385,6 +389,7 @@ impl ImuProcessor {
     pub fn start_calibration_at(&mut self, now: Instant) {
         self.bias_sum = Vec3::ZERO;
         self.bias_samples = 0;
+        self.stationary_secs = 0.0;
         self.calibration_start = Some(now);
     }
 
@@ -410,6 +415,7 @@ impl ImuProcessor {
             if elapsed >= CALIBRATION_DURATION_SECS && self.bias_samples > 0 {
                 self.gyro_bias = self.bias_sum / self.bias_samples as f32;
                 self.calibration_start = None;
+                self.stationary_secs = 0.0;
                 self.filter.reset();
                 let orientation = self.filter.update(accel_bevy, Vec3::ZERO, dt);
                 return ImuStepResult {
@@ -431,9 +437,25 @@ impl ImuProcessor {
             };
         }
 
-        let orientation = self
-            .filter
-            .update(accel_bevy, gyro_bevy - self.gyro_bias, dt);
+        // Automatic Zero-Velocity Update (ZUPT): adapt gyro bias gently via EMA when
+        // the controller rests undisturbed for >= 0.5s.
+        let mut gyro_unbiased = gyro_bevy - self.gyro_bias;
+        let accel_len = accel_bevy.length();
+        if gyro_unbiased.length() < ZUPT_GYRO_THRESHOLD_RAD_S
+            && (accel_len - 1.0).abs() < ZUPT_ACCEL_TOLERANCE_G
+        {
+            if dt > 0.0 && dt.is_finite() {
+                self.stationary_secs += dt;
+                if self.stationary_secs >= ZUPT_HOLD_SECS {
+                    self.gyro_bias = self.gyro_bias.lerp(gyro_bevy, ZUPT_EMA_ALPHA);
+                    gyro_unbiased = gyro_bevy - self.gyro_bias;
+                }
+            }
+        } else {
+            self.stationary_secs = 0.0;
+        }
+
+        let orientation = self.filter.update(accel_bevy, gyro_unbiased, dt);
         ImuStepResult {
             orientation,
             accel_bevy,
@@ -450,9 +472,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn madgwick_converges_to_tilted_gravity() {
+    fn mahony_converges_to_tilted_gravity() {
         // Gravity at 45 deg pitch (tilted around +X so accel points in (0, cos45, -sin45))
-        let mut filter = MadgwickFilter::new(0.15);
+        let mut filter = MahonyFilter::default();
         let pitch_45 = Quat::from_rotation_x(45.0_f32.to_radians());
         let accel_sensor = pitch_45.inverse() * Vec3::Y;
 
@@ -464,24 +486,34 @@ mod tests {
         let rotated_up = filter.orientation() * accel_sensor;
         assert!((rotated_up - Vec3::Y).length() < 1e-3);
 
-        // Also test slewing from flat to 45 deg roll without snapping
-        let mut slew_filter = MadgwickFilter::new(0.4);
+        // Also test slewing from flat to 45 deg roll without snapping using default PI gains
+        let mut slew_filter = MahonyFilter::default();
         slew_filter.update(Vec3::Y, Vec3::ZERO, 0.005);
         let roll_45 = Quat::from_rotation_z(45.0_f32.to_radians());
         let rolled_accel = roll_45.inverse() * Vec3::Y;
-        for _ in 0..600 {
+        for _ in 0..1000 {
             slew_filter.update(rolled_accel, Vec3::ZERO, 0.005);
         }
-        let aligned = slew_filter.orientation() * rolled_accel;
+        let aligned_5s = slew_filter.orientation() * rolled_accel;
         assert!(
-            (aligned - Vec3::Y).length() < 0.02,
-            "expected convergence to +Y, got {aligned:?}"
+            (aligned_5s - Vec3::Y).length() < 0.03,
+            "expected near-convergence to +Y after 5s, got {aligned_5s:?}"
+        );
+
+        // Allow PI integral term to fully settle
+        for _ in 0..12_000 {
+            slew_filter.update(rolled_accel, Vec3::ZERO, 0.005);
+        }
+        let aligned_settled = slew_filter.orientation() * rolled_accel;
+        assert!(
+            (aligned_settled - Vec3::Y).length() < 0.005,
+            "expected full PI convergence to +Y, got {aligned_settled:?}"
         );
     }
 
     #[test]
-    fn madgwick_integrates_90_deg_yaw_around_y() {
-        let mut filter = MadgwickFilter::new(0.06);
+    fn mahony_integrates_90_deg_yaw_around_y() {
+        let mut filter = MahonyFilter::default();
         filter.update(Vec3::Y, Vec3::ZERO, 0.005);
 
         let yaw_rate = PI / 2.0; // 90 deg/s
@@ -492,7 +524,7 @@ mod tests {
 
         let expected = Quat::from_rotation_y(PI / 2.0);
         let dot = filter.orientation().dot(expected).abs();
-        assert!(dot > 0.999, "expected 90 deg yaw, dot={dot}");
+        assert!(dot > 0.9999, "expected exact 90 deg yaw, dot={dot}");
     }
 
     #[test]
@@ -530,12 +562,31 @@ mod tests {
     }
 
     #[test]
-    fn recenter_and_flip_behave_as_expected() {
-        let current = Quat::from_euler(bevy::math::EulerRot::YXZ, 0.4, -0.25, 0.15);
-        let centered = apply_recenter_and_flip(current, current, false);
-        assert!(centered.dot(Quat::IDENTITY).abs() > 0.9999);
+    fn yaw_only_recenter_preserves_true_horizon() {
+        // Recenter while tilted 30 deg pitch + 60 deg yaw
+        let tilted_offset = Quat::from_euler(
+            bevy::math::EulerRot::YXZ,
+            60.0_f32.to_radians(),
+            30.0_f32.to_radians(),
+            0.0,
+        );
+        let at_recenter = apply_recenter_and_flip(tilted_offset, tilted_offset, false);
+        let (p0, r0, y0) = quat_pitch_roll_yaw_deg(at_recenter);
+        assert!(y0.abs() < 0.05, "yaw should recenter to 0, got {y0}");
+        assert!((p0 - 30.0).abs() < 0.05, "true 30 deg pitch must remain, got {p0}");
+        assert!(r0.abs() < 0.05, "roll must remain 0, got {r0}");
 
-        let flipped = apply_recenter_and_flip(current, current, true);
+        // Now place controller flat and rotate to 150 deg yaw -> pure 90 deg yaw with zero phantom tilt
+        let rotated_flat = Quat::from_rotation_y(150.0_f32.to_radians());
+        let relative = apply_recenter_and_flip(rotated_flat, tilted_offset, false);
+        let (p1, r1, y1) = quat_pitch_roll_yaw_deg(relative);
+        assert!(p1.abs() < 0.05, "no phantom pitch expected, got {p1}");
+        assert!(r1.abs() < 0.05, "no phantom roll expected, got {r1}");
+        assert!((y1 - 90.0).abs() < 0.05, "expected 90 deg yaw, got {y1}");
+
+        // Mirror flip rotates 180 deg around Y without corrupting horizon
+        let flat_yaw = Quat::from_rotation_y(60.0_f32.to_radians());
+        let flipped = apply_recenter_and_flip(flat_yaw, tilted_offset, true);
         let expected_flip = Quat::from_rotation_y(PI);
         assert!(flipped.dot(expected_flip).abs() > 0.9999);
     }
@@ -609,18 +660,68 @@ mod tests {
 
     #[test]
     fn gravity_gating_ignores_strong_linear_acceleration() {
-        let mut filter = MadgwickFilter::new(0.25);
+        let mut filter = MahonyFilter::default();
         filter.update(Vec3::Y, Vec3::ZERO, 0.005);
 
-        // Apply 2.5g sideways linear acceleration with zero gyro; gravity gating must suppress drift.
+        // Apply 2.5g and 1.15g sideways linear acceleration with zero gyro; both exceed 0.12g gate.
         for _ in 0..200 {
             filter.update(Vec3::new(2.5, 0.0, 0.0), Vec3::ZERO, 0.005);
+            filter.update(Vec3::new(1.15, 0.0, 0.0), Vec3::ZERO, 0.005);
         }
 
         assert!(
             filter.orientation().dot(Quat::IDENTITY).abs() > 0.9999,
-            "expected no rotation from 2.5g linear accel, got {:?}",
+            "expected no rotation from gated linear accel, got {:?}",
             filter.orientation()
+        );
+    }
+
+    #[test]
+    fn zupt_tracks_and_eliminates_stationary_thermal_drift() {
+        let t0 = Instant::now();
+        let mut proc = ImuProcessor::new();
+        proc.start_calibration_at(t0);
+
+        let zero_frame = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 0],
+        };
+        proc.process_frame_at(zero_frame, 0.0, t0);
+        let t_ready = t0 + Duration::from_millis(1000);
+        let cal_done = proc.process_frame_at(zero_frame, 0.005, t_ready);
+        assert!(cal_done.calibration_just_finished);
+
+        // First test that fast movement (> 0.025 rad/s, e.g. 500 counts = ~0.61 rad/s) does NOT alter gyro_bias.
+        let moving_frame = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 500],
+        };
+        let mut now = t_ready;
+        for _ in 0..150 {
+            now += Duration::from_millis(5);
+            proc.process_frame_at(moving_frame, 0.005, now);
+        }
+        assert!(
+            proc.gyro_bias.length() < 1e-6,
+            "ZUPT must not adapt bias while moving, got {:?}",
+            proc.gyro_bias
+        );
+
+        // Now inject small constant thermal drift (12 counts ≈ 0.0147 rad/s < 0.025 rad/s threshold)
+        // at stationary 1g; after 0.5s hold + EMA adaptation, gyro_bias must converge toward it.
+        let thermal_drift_frame = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 12],
+        };
+        let expected_drift_y = 12.0 * GYRO_SCALE_RAD_S;
+        for _ in 0..1200 {
+            now += Duration::from_millis(5);
+            proc.process_frame_at(thermal_drift_frame, 0.005, now);
+        }
+        assert!(
+            (proc.gyro_bias.y - expected_drift_y).abs() < 5e-4,
+            "ZUPT should adapt gyro_bias.y toward {expected_drift_y}, got {}",
+            proc.gyro_bias.y
         );
     }
 }

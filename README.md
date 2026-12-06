@@ -5,9 +5,9 @@ A lightweight Windows desktop application in Rust that reads a gamepad running i
 ## Highlights
 
 - **Zero External Build Dependencies:** Pure-Rust `hidapi` (`windows-native` backend) — no CMake or extra DLLs required.
-- **Zero-Latency Tracking & Rendering:** Direct orientation updates without artificial slerp smoothing, paired with `PresentMode::AutoNoVsync`.
+- **Zero-Latency Tracking & Rendering:** Non-blocking HID queue draining on every wakeup, direct orientation updates without artificial slerp smoothing, and `PresentMode::AutoNoVsync`.
 - **Switch Pro HID & SPI Calibration:** Sends the `0x80` USB handshake and `0x01` subcommand init sequence, reads SPI user (`0x8026`) / factory (`0x6020`) IMU calibration when available (with standard fallback), and recovers cleanly on hot-plug/sleep.
-- **6-Axis Sensor Fusion:** Madgwick AHRS filter with gravity gating (ignores linear acceleration spikes during rapid shakes) and 1-second stationary gyro bias calibration.
+- **Flight-Grade 6-DOF Sensor Fusion:** Mahony PI AHRS filter with exact axis-angle exponential quaternion integration, clean-gravity gating, 1-second startup gyro bias calibration, automatic stationary ZUPT bias tracking, and horizon-preserving yaw-only recentering.
 - **Futuristic 3D Scene:** Stylized primitive-built gamepad with dark metallic PBR materials, HDR + Bloom neon accents, holographic reference grid/gizmos, idle floating animation, and a minimalist HUD.
 
 ## Requirements
@@ -41,14 +41,14 @@ cargo run --release -- --vid 0x057E --pid 0x2009 --gyro-scale 1.0 --debug
 - `--vid <hex>`: Target USB Vendor ID (default `0x057E`).
 - `--pid <hex>`: Target USB Product ID (default `0x2009`).
 - `--gyro-scale <f32>`: Gyroscope sensitivity multiplier applied on top of SPI/default scaling (default `1.0`).
-- `--debug`: Prints calibration source, effective gyro scale, live HID packet rate (`pkt/s`, `unique`/`dup`), accelerometer magnitude/tilt, and Madgwick Euler angles once per second.
+- `--debug`: Prints calibration source, effective gyro scale, live HID packet rate (`pkt/s`, `unique`/`dup`), accelerometer magnitude/tilt, and Mahony Euler angles once per second.
 - `-h`, `--help`: Show CLI help.
 
 ## Keyboard Shortcuts
 
 | Key | Action |
 | --- | --- |
-| `Space` or `R` | Recenter current controller orientation as neutral forward |
+| `Space` or `R` | Recenter yaw around Y axis while preserving the true gravity horizon |
 | `C` | Start a ~1 second stationary gyro bias calibration (rest controller flat) |
 | `M` | Flip display view 180° (mirror mode) |
 

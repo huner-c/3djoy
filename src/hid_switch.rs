@@ -34,6 +34,7 @@ const SPI_USER_CAL_LEN: u8 = 26;
 const READ_TIMEOUT_MS: i32 = 100;
 const IDLE_TIMEOUT_LIMIT: u32 = 25;
 const RECONNECT_RETRY_MS: u64 = 800;
+const MAX_DRAIN_PACKETS: usize = 64;
 
 /// Configuration for selecting the target HID gamepad and IMU processing options.
 #[derive(Debug, Clone, Copy)]
@@ -158,7 +159,7 @@ pub fn parse_input_report_0x30(buf: &[u8]) -> Option<[RawImuFrame; 3]> {
     Some(frames)
 }
 
-/// Spawns the background HID reader & Madgwick fusion thread.
+/// Spawns the background HID reader & Mahony fusion thread.
 pub fn spawn_hid_thread(config: HidConfig) -> (Arc<SharedImuState>, JoinHandle<()>) {
     let shared = Arc::new(SharedImuState::default());
     let thread_state = Arc::clone(&shared);
@@ -530,15 +531,69 @@ fn run_connected_session(
             }
             Ok(n) => {
                 idle_timeouts = 0;
-                if let Some(frames) = parse_input_report_0x30(&buf[..n]) {
-                    let now = Instant::now();
-                    let dt_packet = match last_imu_packet {
-                        Some(prev) => now.saturating_duration_since(prev).as_secs_f32().min(0.05),
-                        None => 0.0,
-                    };
-                    last_imu_packet = Some(now);
 
-                    let outcome = process_imu_packet(&mut processor, frames, dt_packet, now);
+                let mut latest_outcome = None;
+                let mut any_cal_finished = false;
+                let mut drain_err = None;
+
+                let mut handle_packet = |packet: &[u8]| {
+                    if let Some(frames) = parse_input_report_0x30(packet) {
+                        let now = Instant::now();
+                        let dt_packet = match last_imu_packet {
+                            Some(prev) => now.saturating_duration_since(prev).as_secs_f32().min(0.05),
+                            None => 0.0,
+                        };
+                        last_imu_packet = Some(now);
+
+                        let outcome = process_imu_packet(&mut processor, frames, dt_packet, now);
+                        any_cal_finished |= outcome.calibration_just_finished;
+                        latest_outcome = Some(outcome);
+
+                        if config.debug {
+                            debug_packet_count = debug_packet_count.saturating_add(1);
+                            if outcome.is_duplicate_frames {
+                                debug_dup_count = debug_dup_count.saturating_add(1);
+                            }
+                            let dbg_elapsed = now.saturating_duration_since(debug_window_start);
+                            if dbg_elapsed >= Duration::from_secs(1) {
+                                let elapsed_secs = dbg_elapsed.as_secs_f32().max(1e-3);
+                                let pkt_rate = debug_packet_count as f32 / elapsed_secs;
+                                let frame_kind = if debug_dup_count * 2 >= debug_packet_count {
+                                    "dup"
+                                } else {
+                                    "unique"
+                                };
+                                let res = outcome.result;
+                                let accel_mag = res.accel_bevy.length();
+                                let (accel_pitch, accel_roll) = accel_pitch_roll_deg(res.accel_bevy);
+                                let (pitch, roll, yaw) = quat_pitch_roll_yaw_deg(res.orientation);
+                                println!(
+                                    "[DEBUG] {pkt_rate:.1} pkt/s ({frame_kind}) | |a|={accel_mag:.2}g accel(pitch={accel_pitch:+.1}°, roll={accel_roll:+.1}°) | mahony(pitch={pitch:+.1}°, roll={roll:+.1}°, yaw={yaw:+.1}°)"
+                                );
+                                debug_window_start = now;
+                                debug_packet_count = 0;
+                                debug_dup_count = 0;
+                            }
+                        }
+                    }
+                };
+
+                handle_packet(&buf[..n]);
+
+                // Non-blocking drain of any additional queued HID reports so Bevy always
+                // receives the freshest controller orientation without queue lag.
+                for _ in 0..MAX_DRAIN_PACKETS {
+                    match device.read_timeout(&mut buf, 0) {
+                        Ok(0) => break,
+                        Ok(m) => handle_packet(&buf[..m]),
+                        Err(err) => {
+                            drain_err = Some(err);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(outcome) = latest_outcome {
                     let res = outcome.result;
                     let conn_status = match res.status {
                         CalibrationStatus::Calibrating { progress } => {
@@ -550,36 +605,15 @@ fn run_connected_session(
                         s.orientation = res.orientation;
                         s.status = conn_status;
                         s.device_name = Some(device_name.to_string());
-                        if outcome.calibration_just_finished {
+                        if any_cal_finished {
                             s.calibration_generation = s.calibration_generation.wrapping_add(1);
                         }
                     });
+                }
 
-                    if config.debug {
-                        debug_packet_count = debug_packet_count.saturating_add(1);
-                        if outcome.is_duplicate_frames {
-                            debug_dup_count = debug_dup_count.saturating_add(1);
-                        }
-                        let dbg_elapsed = now.saturating_duration_since(debug_window_start);
-                        if dbg_elapsed >= Duration::from_secs(1) {
-                            let elapsed_secs = dbg_elapsed.as_secs_f32().max(1e-3);
-                            let pkt_rate = debug_packet_count as f32 / elapsed_secs;
-                            let frame_kind = if debug_dup_count * 2 >= debug_packet_count {
-                                "dup"
-                            } else {
-                                "unique"
-                            };
-                            let accel_mag = res.accel_bevy.length();
-                            let (accel_pitch, accel_roll) = accel_pitch_roll_deg(res.accel_bevy);
-                            let (pitch, roll, yaw) = quat_pitch_roll_yaw_deg(res.orientation);
-                            println!(
-                                "[DEBUG] {pkt_rate:.1} pkt/s ({frame_kind}) | |a|={accel_mag:.2}g accel(pitch={accel_pitch:+.1}°, roll={accel_roll:+.1}°) | madgwick(pitch={pitch:+.1}°, roll={roll:+.1}°, yaw={yaw:+.1}°)"
-                            );
-                            debug_window_start = now;
-                            debug_packet_count = 0;
-                            debug_dup_count = 0;
-                        }
-                    }
+                if let Some(err) = drain_err {
+                    eprintln!("[HID] Read error (disconnected): {err}");
+                    break;
                 }
             }
             Err(err) => {
