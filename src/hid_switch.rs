@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 use bevy::math::Quat;
 use hidapi::{DeviceInfo, HidApi, HidDevice, HidResult};
 
-use crate::imu::{CalibrationStatus, ImuProcessor, RawImuFrame};
+use crate::imu::{
+    CalibrationStatus, ImuProcessor, ImuStepResult, RawImuFrame, accel_pitch_roll_deg,
+    quat_pitch_roll_yaw_deg,
+};
 
 /// Default Nintendo Switch Pro Controller USB Vendor ID.
 pub const DEFAULT_VID: u16 = 0x057E;
@@ -25,11 +28,13 @@ const READ_TIMEOUT_MS: i32 = 100;
 const IDLE_TIMEOUT_LIMIT: u32 = 25;
 const RECONNECT_RETRY_MS: u64 = 800;
 
-/// Configuration for selecting the target HID gamepad.
+/// Configuration for selecting the target HID gamepad and IMU processing options.
 #[derive(Debug, Clone, Copy)]
 pub struct HidConfig {
     pub vid: u16,
     pub pid: u16,
+    pub gyro_scale: f32,
+    pub debug: bool,
 }
 
 impl Default for HidConfig {
@@ -37,6 +42,8 @@ impl Default for HidConfig {
         Self {
             vid: DEFAULT_VID,
             pid: DEFAULT_PID,
+            gyro_scale: 1.0,
+            debug: false,
         }
     }
 }
@@ -190,7 +197,7 @@ fn hid_worker_loop(config: HidConfig, state: Arc<SharedImuState>) {
                     continue;
                 }
 
-                run_connected_session(&device, &device_name, &state);
+                run_connected_session(&device, &device_name, config, &state);
                 state.set_disconnected();
             }
             None => {
@@ -334,8 +341,71 @@ fn send_subcommand(
     Ok(())
 }
 
-fn run_connected_session(device: &HidDevice, device_name: &str, state: &Arc<SharedImuState>) {
-    let mut processor = ImuProcessor::new();
+/// Result of integrating one `0x30` HID packet's IMU payload.
+#[derive(Debug, Clone, Copy)]
+pub struct PacketProcessOutcome {
+    pub result: ImuStepResult,
+    pub calibration_just_finished: bool,
+    pub is_duplicate_frames: bool,
+    #[cfg(test)]
+    pub integrated_dt: f32,
+}
+
+/// Processes 3 IMU frames extracted from a `0x30` packet using the real packet
+/// duration `dt_packet` without any artificial lower clamp.
+///
+/// If all 3 slots contain identical samples (common on high-polling third-party
+/// dongles), only a single frame is integrated over `dt_packet`; otherwise the 3
+/// unique samples are integrated sequentially with `dt_packet / 3.0`.
+pub fn process_imu_packet(
+    processor: &mut ImuProcessor,
+    frames: [RawImuFrame; 3],
+    dt_packet: f32,
+    now: Instant,
+) -> PacketProcessOutcome {
+    let dt_clamped = if dt_packet.is_finite() {
+        dt_packet.clamp(0.0, 0.05)
+    } else {
+        0.0
+    };
+    let is_duplicate_frames = frames[0] == frames[1] && frames[1] == frames[2];
+
+    if is_duplicate_frames {
+        let res = processor.process_frame_at(frames[0], dt_clamped, now);
+        return PacketProcessOutcome {
+            result: res,
+            calibration_just_finished: res.calibration_just_finished,
+            is_duplicate_frames: true,
+            #[cfg(test)]
+            integrated_dt: dt_clamped,
+        };
+    }
+
+    let dt_per_frame = dt_clamped / 3.0;
+    let mut cal_finished = false;
+    let mut last_result = None;
+    for frame in frames {
+        let res = processor.process_frame_at(frame, dt_per_frame, now);
+        cal_finished |= res.calibration_just_finished;
+        last_result = Some(res);
+    }
+
+    PacketProcessOutcome {
+        result: last_result.expect("frames array always has 3 elements"),
+        calibration_just_finished: cal_finished,
+        is_duplicate_frames: false,
+        #[cfg(test)]
+        integrated_dt: dt_per_frame * 3.0,
+    }
+}
+
+fn run_connected_session(
+    device: &HidDevice,
+    device_name: &str,
+    config: HidConfig,
+    state: &Arc<SharedImuState>,
+) {
+    let mut processor = ImuProcessor::with_gyro_scale(config.gyro_scale);
     state.recalibrate_requested.store(false, Ordering::Release);
     state.update_snapshot(|s| {
         s.status = ConnectionStatus::Calibrating { progress: 0.0 };
@@ -345,6 +415,9 @@ fn run_connected_session(device: &HidDevice, device_name: &str, state: &Arc<Shar
     let mut buf = [0u8; 64];
     let mut idle_timeouts: u32 = 0;
     let mut last_imu_packet: Option<Instant> = None;
+    let mut debug_window_start = Instant::now();
+    let mut debug_packet_count: u32 = 0;
+    let mut debug_dup_count: u32 = 0;
 
     while !state.shutdown.load(Ordering::Acquire) {
         if state.recalibrate_requested.swap(false, Ordering::AcqRel) {
@@ -368,40 +441,53 @@ fn run_connected_session(device: &HidDevice, device_name: &str, state: &Arc<Shar
                 idle_timeouts = 0;
                 if let Some(frames) = parse_input_report_0x30(&buf[..n]) {
                     let now = Instant::now();
-                    let dt_per_frame = match last_imu_packet {
-                        Some(prev) => {
-                            (now.saturating_duration_since(prev).as_secs_f32() / 3.0)
-                                .clamp(0.001, 0.02)
-                        }
-                        None => 0.005,
+                    let dt_packet = match last_imu_packet {
+                        Some(prev) => now.saturating_duration_since(prev).as_secs_f32().min(0.05),
+                        None => 0.0,
                     };
                     last_imu_packet = Some(now);
 
-                    let mut last_result = None;
-                    let mut cal_finished = false;
-                    for frame in frames {
-                        let res = processor.process_frame_at(frame, dt_per_frame, now);
-                        if res.calibration_just_finished {
-                            cal_finished = true;
+                    let outcome = process_imu_packet(&mut processor, frames, dt_packet, now);
+                    let res = outcome.result;
+                    let conn_status = match res.status {
+                        CalibrationStatus::Calibrating { progress } => {
+                            ConnectionStatus::Calibrating { progress }
                         }
-                        last_result = Some(res);
-                    }
+                        CalibrationStatus::Ready => ConnectionStatus::Connected,
+                    };
+                    state.update_snapshot(|s| {
+                        s.orientation = res.orientation;
+                        s.status = conn_status;
+                        s.device_name = Some(device_name.to_string());
+                        if outcome.calibration_just_finished {
+                            s.calibration_generation = s.calibration_generation.wrapping_add(1);
+                        }
+                    });
 
-                    if let Some(res) = last_result {
-                        let conn_status = match res.status {
-                            CalibrationStatus::Calibrating { progress } => {
-                                ConnectionStatus::Calibrating { progress }
-                            }
-                            CalibrationStatus::Ready => ConnectionStatus::Connected,
-                        };
-                        state.update_snapshot(|s| {
-                            s.orientation = res.orientation;
-                            s.status = conn_status;
-                            s.device_name = Some(device_name.to_string());
-                            if cal_finished {
-                                s.calibration_generation = s.calibration_generation.wrapping_add(1);
-                            }
-                        });
+                    if config.debug {
+                        debug_packet_count = debug_packet_count.saturating_add(1);
+                        if outcome.is_duplicate_frames {
+                            debug_dup_count = debug_dup_count.saturating_add(1);
+                        }
+                        let dbg_elapsed = now.saturating_duration_since(debug_window_start);
+                        if dbg_elapsed >= Duration::from_secs(1) {
+                            let elapsed_secs = dbg_elapsed.as_secs_f32().max(1e-3);
+                            let pkt_rate = debug_packet_count as f32 / elapsed_secs;
+                            let frame_kind = if debug_dup_count * 2 >= debug_packet_count {
+                                "dup"
+                            } else {
+                                "unique"
+                            };
+                            let accel_mag = res.accel_bevy.length();
+                            let (accel_pitch, accel_roll) = accel_pitch_roll_deg(res.accel_bevy);
+                            let (pitch, roll, yaw) = quat_pitch_roll_yaw_deg(res.orientation);
+                            println!(
+                                "[DEBUG] {pkt_rate:.1} pkt/s ({frame_kind}) | |a|={accel_mag:.2}g accel(pitch={accel_pitch:+.1}°, roll={accel_roll:+.1}°) | madgwick(pitch={pitch:+.1}°, roll={roll:+.1}°, yaw={yaw:+.1}°)"
+                            );
+                            debug_window_start = now;
+                            debug_packet_count = 0;
+                            debug_dup_count = 0;
+                        }
                     }
                 }
             }
@@ -474,5 +560,91 @@ mod tests {
         let mut short = [0u8; 48];
         short[0] = 0x30;
         assert!(parse_input_report_0x30(&short).is_none());
+    }
+
+    fn finish_stationary_calibration(proc: &mut ImuProcessor, t0: Instant) -> Instant {
+        let flat = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 0],
+        };
+        proc.start_calibration_at(t0);
+        process_imu_packet(proc, [flat; 3], 0.0, t0);
+        let t_cal = t0 + Duration::from_millis(1000);
+        let done = process_imu_packet(proc, [flat; 3], 0.001, t_cal);
+        assert!(done.calibration_just_finished);
+        t_cal
+    }
+
+    #[test]
+    fn high_frequency_1000hz_unique_frames_integrate_exact_90_deg() {
+        let t0 = Instant::now();
+        let mut proc = ImuProcessor::new();
+        let t_start = finish_stationary_calibration(&mut proc, t0);
+
+        // 1475 * 0.06103 deg/s = 90.019 deg/s around Switch +Z (Bevy +Y)
+        let f0 = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 1474],
+        };
+        let f1 = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 1475],
+        };
+        let f2 = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 1476],
+        };
+
+        let mut total_dt = 0.0_f32;
+        let mut last_q = Quat::IDENTITY;
+        for i in 1..=1000 {
+            let now = t_start + Duration::from_millis(i);
+            let out = process_imu_packet(&mut proc, [f0, f1, f2], 0.001, now);
+            assert!(!out.is_duplicate_frames);
+            total_dt += out.integrated_dt;
+            last_q = out.result.orientation;
+        }
+
+        assert!(
+            total_dt <= 1.001,
+            "integrated dt must not exceed wall clock: {total_dt}"
+        );
+        let (_, _, yaw_deg) = quat_pitch_roll_yaw_deg(last_q);
+        assert!(
+            (yaw_deg - 90.0).abs() < 1.0,
+            "expected ~90 deg yaw at 1000Hz unique frames, got {yaw_deg}"
+        );
+    }
+
+    #[test]
+    fn high_frequency_1000hz_duplicate_frames_integrate_exact_90_deg() {
+        let t0 = Instant::now();
+        let mut proc = ImuProcessor::new();
+        let t_start = finish_stationary_calibration(&mut proc, t0);
+
+        let dup_frame = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 1475],
+        };
+
+        let mut total_dt = 0.0_f32;
+        let mut last_q = Quat::IDENTITY;
+        for i in 1..=1000 {
+            let now = t_start + Duration::from_millis(i);
+            let out = process_imu_packet(&mut proc, [dup_frame; 3], 0.001, now);
+            assert!(out.is_duplicate_frames);
+            total_dt += out.integrated_dt;
+            last_q = out.result.orientation;
+        }
+
+        assert!(
+            total_dt <= 1.001,
+            "integrated dt must not exceed wall clock: {total_dt}"
+        );
+        let (_, _, yaw_deg) = quat_pitch_roll_yaw_deg(last_q);
+        assert!(
+            (yaw_deg - 90.0).abs() < 1.0,
+            "expected ~90 deg yaw at 1000Hz duplicate frames, got {yaw_deg}"
+        );
     }
 }

@@ -13,7 +13,7 @@ pub const GYRO_SCALE_RAD_S: f32 = 0.06103_f32.to_radians();
 pub const CALIBRATION_DURATION_SECS: f32 = 1.0;
 
 /// Madgwick gradient-descent gain balancing gyro responsiveness and accel drift correction.
-pub const DEFAULT_BETA: f32 = 0.06;
+pub const DEFAULT_BETA: f32 = 0.12;
 
 /// Single IMU frame decoded from a Switch Pro `0x30` input report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,8 +24,8 @@ pub struct RawImuFrame {
 
 impl RawImuFrame {
     /// Converts raw integer samples to physical Switch IMU units:
-    /// accelerometer in `g` and gyroscope in `rad/s`.
-    pub fn to_scaled_vectors(self) -> (Vec3, Vec3) {
+    /// accelerometer in `g` and gyroscope in `rad/s`, scaled by `gyro_scale`.
+    pub fn to_scaled_vectors_with_gyro_scale(self, gyro_scale: f32) -> (Vec3, Vec3) {
         let accel = Vec3::new(
             self.accel_raw[0] as f32,
             self.accel_raw[1] as f32,
@@ -36,9 +36,14 @@ impl RawImuFrame {
             self.gyro_raw[0] as f32,
             self.gyro_raw[1] as f32,
             self.gyro_raw[2] as f32,
-        ) * GYRO_SCALE_RAD_S;
+        ) * (GYRO_SCALE_RAD_S * gyro_scale);
 
         (accel, gyro)
+    }
+
+    #[cfg(test)]
+    pub fn to_scaled_vectors(self) -> (Vec3, Vec3) {
+        self.to_scaled_vectors_with_gyro_scale(1.0)
     }
 }
 
@@ -110,17 +115,18 @@ impl MadgwickFilter {
     /// Advances the filter by `dt` seconds using Bevy-mapped `accel_g` (in `g`)
     /// and `gyro_rad_s` (in `rad/s`).
     pub fn update(&mut self, accel_g: Vec3, gyro_rad_s: Vec3, dt: f32) -> Quat {
-        if dt <= 0.0 || !dt.is_finite() {
-            return self.q;
-        }
-
-        // Snap pitch/roll to the gravity vector on the first valid sample so
-        // initial tilt appears immediately instead of slewing slowly from flat.
+        // Snap pitch/roll to the gravity vector on the first valid sample even when
+        // `dt == 0.0` (e.g. the very first packet), so initial tilt is immediate without
+        // fabricating elapsed integration time.
         let accel_len_sq = accel_g.length_squared();
         if !self.initialized_gravity && accel_len_sq > 1e-4 {
             let a_norm = accel_g / accel_len_sq.sqrt();
             self.q = Quat::from_rotation_arc(a_norm, Vec3::Y).normalize();
             self.initialized_gravity = true;
+            return self.q;
+        }
+
+        if dt <= 0.0 || !dt.is_finite() {
             return self.q;
         }
 
@@ -174,6 +180,23 @@ impl MadgwickFilter {
     }
 }
 
+/// Computes pure accelerometer pitch and roll angles in degrees (YXZ Bevy convention).
+#[inline]
+pub fn accel_pitch_roll_deg(accel_bevy: Vec3) -> (f32, f32) {
+    let pitch = (-accel_bevy.z)
+        .atan2((accel_bevy.x * accel_bevy.x + accel_bevy.y * accel_bevy.y).sqrt())
+        .to_degrees();
+    let roll = accel_bevy.x.atan2(accel_bevy.y).to_degrees();
+    (pitch, roll)
+}
+
+/// Computes `(pitch, roll, yaw)` in degrees from an orientation quaternion (YXZ Bevy convention).
+#[inline]
+pub fn quat_pitch_roll_yaw_deg(q: Quat) -> (f32, f32, f32) {
+    let (yaw, pitch, roll) = q.to_euler(bevy::math::EulerRot::YXZ);
+    (pitch.to_degrees(), roll.to_degrees(), yaw.to_degrees())
+}
+
 /// Calibration phase reported by [`ImuProcessor`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CalibrationStatus {
@@ -185,6 +208,7 @@ pub enum CalibrationStatus {
 #[derive(Debug, Clone, Copy)]
 pub struct ImuStepResult {
     pub orientation: Quat,
+    pub accel_bevy: Vec3,
     pub status: CalibrationStatus,
     pub calibration_just_finished: bool,
 }
@@ -193,6 +217,7 @@ pub struct ImuStepResult {
 /// calibration (~1 s), and 6-axis Madgwick fusion.
 pub struct ImuProcessor {
     filter: MadgwickFilter,
+    gyro_scale: f32,
     gyro_bias: Vec3,
     bias_sum: Vec3,
     bias_samples: u32,
@@ -207,8 +232,13 @@ impl Default for ImuProcessor {
 
 impl ImuProcessor {
     pub fn new() -> Self {
+        Self::with_gyro_scale(1.0)
+    }
+
+    pub fn with_gyro_scale(gyro_scale: f32) -> Self {
         let mut proc = Self {
             filter: MadgwickFilter::default(),
+            gyro_scale,
             gyro_bias: Vec3::ZERO,
             bias_sum: Vec3::ZERO,
             bias_samples: 0,
@@ -236,7 +266,7 @@ impl ImuProcessor {
         dt: f32,
         now: Instant,
     ) -> ImuStepResult {
-        let (accel_switch, gyro_switch) = frame.to_scaled_vectors();
+        let (accel_switch, gyro_switch) = frame.to_scaled_vectors_with_gyro_scale(self.gyro_scale);
         let accel_bevy = map_switch_imu_to_bevy(accel_switch);
         let gyro_bevy = map_switch_imu_to_bevy(gyro_switch);
 
@@ -254,6 +284,7 @@ impl ImuProcessor {
                 let orientation = self.filter.update(accel_bevy, Vec3::ZERO, dt);
                 return ImuStepResult {
                     orientation,
+                    accel_bevy,
                     status: CalibrationStatus::Ready,
                     calibration_just_finished: true,
                 };
@@ -264,6 +295,7 @@ impl ImuProcessor {
                 .update(accel_bevy, gyro_bevy - self.gyro_bias, dt);
             return ImuStepResult {
                 orientation,
+                accel_bevy,
                 status: CalibrationStatus::Calibrating { progress },
                 calibration_just_finished: false,
             };
@@ -274,6 +306,7 @@ impl ImuProcessor {
             .update(accel_bevy, gyro_bevy - self.gyro_bias, dt);
         ImuStepResult {
             orientation,
+            accel_bevy,
             status: CalibrationStatus::Ready,
             calibration_just_finished: false,
         }
@@ -375,5 +408,32 @@ mod tests {
         let flipped = apply_recenter_and_flip(current, current, true);
         let expected_flip = Quat::from_rotation_y(PI);
         assert!(flipped.dot(expected_flip).abs() > 0.9999);
+    }
+
+    #[test]
+    fn accel_and_quat_euler_angles_match() {
+        let q = Quat::from_euler(bevy::math::EulerRot::YXZ, 0.25, 45.0_f32.to_radians(), 30.0_f32.to_radians());
+        let accel_bevy = q.inverse() * Vec3::Y;
+
+        let (ap, ar) = accel_pitch_roll_deg(accel_bevy);
+        let (qp, qr, qy) = quat_pitch_roll_yaw_deg(q);
+
+        assert!((ap - 45.0).abs() < 0.05, "accel pitch={ap}");
+        assert!((ar - 30.0).abs() < 0.05, "accel roll={ar}");
+        assert!((qp - 45.0).abs() < 0.05, "quat pitch={qp}");
+        assert!((qr - 30.0).abs() < 0.05, "quat roll={qr}");
+        assert!((qy - 0.25_f32.to_degrees()).abs() < 0.05, "quat yaw={qy}");
+    }
+
+    #[test]
+    fn gyro_scale_scales_integration_proportionally() {
+        let frame = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 1000],
+        };
+        let (accel, gyro_half) = frame.to_scaled_vectors_with_gyro_scale(0.5);
+        let (_, gyro_full) = frame.to_scaled_vectors();
+        assert!((accel.z - 1.0).abs() < 1e-5);
+        assert!((gyro_half.z - gyro_full.z * 0.5).abs() < 1e-6);
     }
 }

@@ -23,13 +23,16 @@ cargo build --release
 .\target\release\joy3d.exe
 ```
 
-### Özel VID / PID Seçimi
+### Özel VID / PID, Gyro Ölçeği ve Tanı Modu
 
-Varsayılan olarak Nintendo Switch Pro Controller kimliği (`VID=0x057E`, `PID=0x2009`) aranır. Bu cihaz bulunamazsa bağlı HID oyun kumandalarının `VID`, `PID` ve ürün adları konsola yazdırılır. Farklı bir cihaz kimliği belirtmek için:
+Varsayılan olarak Nintendo Switch Pro Controller kimliği (`VID=0x057E`, `PID=0x2009`) aranır. Bu cihaz bulunamazsa bağlı HID oyun kumandalarının `VID`, `PID` ve ürün adları konsola yazdırılır. Farklı bir cihaz kimliği, jiroskop hassasiyet çarpanı veya saniyelik tanı çıktısı için:
 
 ```powershell
-cargo run --release -- --vid 0x057E --pid 0x2009
+cargo run --release -- --vid 0x057E --pid 0x2009 --gyro-scale 1.0 --debug
 ```
+
+- `--gyro-scale <f32>`: Jiroskop hassasiyet çarpanı (varsayılan `1.0`).
+- `--debug`: Saniyede bir konsola paket hızı (`pkt/s`), kare tekrar durumu (`unique`/`dup`), ivmeölçer büyüklüğü/eğimi ve Madgwick çıktı açılarını yazdırır.
 
 ## Klavye Kısayolları
 
