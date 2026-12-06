@@ -19,7 +19,7 @@ pub const DEFAULT_KP: f32 = 1.2;
 pub const DEFAULT_KI: f32 = 0.05;
 
 /// Maximum deviation from 1.0g where accelerometer gravity correction is trusted.
-pub const GRAVITY_GATE_TOLERANCE_G: f32 = 0.12;
+pub const GRAVITY_GATE_TOLERANCE_G: f32 = 0.25;
 
 /// Continuous stationary duration required before Zero-Velocity Update (ZUPT) adapts gyro bias.
 pub const ZUPT_HOLD_SECS: f32 = 0.5;
@@ -663,16 +663,27 @@ mod tests {
         let mut filter = MahonyFilter::default();
         filter.update(Vec3::Y, Vec3::ZERO, 0.005);
 
-        // Apply 2.5g and 1.15g sideways linear acceleration with zero gyro; both exceed 0.12g gate.
+        // Apply 2.5g and 1.35g sideways linear acceleration with zero gyro; both exceed 0.25g gate.
         for _ in 0..200 {
             filter.update(Vec3::new(2.5, 0.0, 0.0), Vec3::ZERO, 0.005);
-            filter.update(Vec3::new(1.15, 0.0, 0.0), Vec3::ZERO, 0.005);
+            filter.update(Vec3::new(1.35, 0.0, 0.0), Vec3::ZERO, 0.005);
         }
 
         assert!(
             filter.orientation().dot(Quat::IDENTITY).abs() > 0.9999,
             "expected no rotation from gated linear accel, got {:?}",
             filter.orientation()
+        );
+
+        // A tilted 1.14g vector IS within the 0.25g gate and must pull orientation toward +Y.
+        let tilted_114g = (Quat::from_rotation_z(30.0_f32.to_radians()).inverse() * Vec3::Y) * 1.14;
+        for _ in 0..400 {
+            filter.update(tilted_114g, Vec3::ZERO, 0.005);
+        }
+        let residual = (filter.orientation() * tilted_114g.normalize() - Vec3::Y).length();
+        assert!(
+            residual < 0.1,
+            "expected 1.14g inside 0.25g gate to correct toward +Y, residual={residual}"
         );
     }
 

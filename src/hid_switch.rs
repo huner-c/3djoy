@@ -478,6 +478,64 @@ pub fn process_imu_packet(
     }
 }
 
+/// Summary of processing a batch of queued `0x30` packets over a shared wall-clock interval.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchProcessOutcome {
+    pub latest: PacketProcessOutcome,
+    pub any_calibration_finished: bool,
+    pub dup_count: u32,
+    #[cfg(test)]
+    pub total_integrated_dt: f32,
+}
+
+/// Processes a batch of `0x30` packets collected during one blocking read + non-blocking
+/// buffer drain, dividing `dt_total` evenly across all packets so trailing drained
+/// packets retain accurate integration timing.
+pub fn process_imu_packet_batch(
+    processor: &mut ImuProcessor,
+    packets: &[[RawImuFrame; 3]],
+    dt_total: f32,
+    now: Instant,
+) -> Option<BatchProcessOutcome> {
+    if packets.is_empty() {
+        return None;
+    }
+
+    let dt_clamped = if dt_total.is_finite() {
+        dt_total.clamp(0.0, 0.05)
+    } else {
+        0.0
+    };
+    let dt_each = dt_clamped / packets.len() as f32;
+
+    let mut latest = None;
+    let mut any_calibration_finished = false;
+    let mut dup_count: u32 = 0;
+    #[cfg(test)]
+    let mut total_integrated_dt = 0.0_f32;
+
+    for &frames in packets {
+        let outcome = process_imu_packet(processor, frames, dt_each, now);
+        any_calibration_finished |= outcome.calibration_just_finished;
+        if outcome.is_duplicate_frames {
+            dup_count = dup_count.saturating_add(1);
+        }
+        #[cfg(test)]
+        {
+            total_integrated_dt += outcome.integrated_dt;
+        }
+        latest = Some(outcome);
+    }
+
+    latest.map(|latest| BatchProcessOutcome {
+        latest,
+        any_calibration_finished,
+        dup_count,
+        #[cfg(test)]
+        total_integrated_dt,
+    })
+}
+
 fn run_connected_session(
     device: &HidDevice,
     device_name: &str,
@@ -505,6 +563,7 @@ fn run_connected_session(
     });
 
     let mut buf = [0u8; 64];
+    let mut drained_packets: Vec<[RawImuFrame; 3]> = Vec::with_capacity(MAX_DRAIN_PACKETS + 1);
     let mut idle_timeouts: u32 = 0;
     let mut last_imu_packet: Option<Instant> = None;
     let mut debug_window_start = Instant::now();
@@ -531,29 +590,61 @@ fn run_connected_session(
             }
             Ok(n) => {
                 idle_timeouts = 0;
+                drained_packets.clear();
 
-                let mut latest_outcome = None;
-                let mut any_cal_finished = false;
+                if let Some(frames) = parse_input_report_0x30(&buf[..n]) {
+                    drained_packets.push(frames);
+                }
+
+                // Non-blocking drain of any additional queued HID reports so Bevy always
+                // receives the freshest controller orientation without queue lag.
                 let mut drain_err = None;
+                for _ in 0..MAX_DRAIN_PACKETS {
+                    match device.read_timeout(&mut buf, 0) {
+                        Ok(0) => break,
+                        Ok(m) => {
+                            if let Some(frames) = parse_input_report_0x30(&buf[..m]) {
+                                drained_packets.push(frames);
+                            }
+                        }
+                        Err(err) => {
+                            drain_err = Some(err);
+                            break;
+                        }
+                    }
+                }
 
-                let mut handle_packet = |packet: &[u8]| {
-                    if let Some(frames) = parse_input_report_0x30(packet) {
-                        let now = Instant::now();
-                        let dt_packet = match last_imu_packet {
-                            Some(prev) => now.saturating_duration_since(prev).as_secs_f32().min(0.05),
-                            None => 0.0,
+                if !drained_packets.is_empty() {
+                    let now = Instant::now();
+                    let dt_total = match last_imu_packet {
+                        Some(prev) => now.saturating_duration_since(prev).as_secs_f32().min(0.05),
+                        None => 0.0,
+                    };
+                    last_imu_packet = Some(now);
+
+                    if let Some(batch) =
+                        process_imu_packet_batch(&mut processor, &drained_packets, dt_total, now)
+                    {
+                        let res = batch.latest.result;
+                        let conn_status = match res.status {
+                            CalibrationStatus::Calibrating { progress } => {
+                                ConnectionStatus::Calibrating { progress }
+                            }
+                            CalibrationStatus::Ready => ConnectionStatus::Connected,
                         };
-                        last_imu_packet = Some(now);
-
-                        let outcome = process_imu_packet(&mut processor, frames, dt_packet, now);
-                        any_cal_finished |= outcome.calibration_just_finished;
-                        latest_outcome = Some(outcome);
+                        state.update_snapshot(|s| {
+                            s.orientation = res.orientation;
+                            s.status = conn_status;
+                            s.device_name = Some(device_name.to_string());
+                            if batch.any_calibration_finished {
+                                s.calibration_generation = s.calibration_generation.wrapping_add(1);
+                            }
+                        });
 
                         if config.debug {
-                            debug_packet_count = debug_packet_count.saturating_add(1);
-                            if outcome.is_duplicate_frames {
-                                debug_dup_count = debug_dup_count.saturating_add(1);
-                            }
+                            debug_packet_count =
+                                debug_packet_count.saturating_add(drained_packets.len() as u32);
+                            debug_dup_count = debug_dup_count.saturating_add(batch.dup_count);
                             let dbg_elapsed = now.saturating_duration_since(debug_window_start);
                             if dbg_elapsed >= Duration::from_secs(1) {
                                 let elapsed_secs = dbg_elapsed.as_secs_f32().max(1e-3);
@@ -563,9 +654,9 @@ fn run_connected_session(
                                 } else {
                                     "unique"
                                 };
-                                let res = outcome.result;
                                 let accel_mag = res.accel_bevy.length();
-                                let (accel_pitch, accel_roll) = accel_pitch_roll_deg(res.accel_bevy);
+                                let (accel_pitch, accel_roll) =
+                                    accel_pitch_roll_deg(res.accel_bevy);
                                 let (pitch, roll, yaw) = quat_pitch_roll_yaw_deg(res.orientation);
                                 println!(
                                     "[DEBUG] {pkt_rate:.1} pkt/s ({frame_kind}) | |a|={accel_mag:.2}g accel(pitch={accel_pitch:+.1}°, roll={accel_roll:+.1}°) | mahony(pitch={pitch:+.1}°, roll={roll:+.1}°, yaw={yaw:+.1}°)"
@@ -576,39 +667,6 @@ fn run_connected_session(
                             }
                         }
                     }
-                };
-
-                handle_packet(&buf[..n]);
-
-                // Non-blocking drain of any additional queued HID reports so Bevy always
-                // receives the freshest controller orientation without queue lag.
-                for _ in 0..MAX_DRAIN_PACKETS {
-                    match device.read_timeout(&mut buf, 0) {
-                        Ok(0) => break,
-                        Ok(m) => handle_packet(&buf[..m]),
-                        Err(err) => {
-                            drain_err = Some(err);
-                            break;
-                        }
-                    }
-                }
-
-                if let Some(outcome) = latest_outcome {
-                    let res = outcome.result;
-                    let conn_status = match res.status {
-                        CalibrationStatus::Calibrating { progress } => {
-                            ConnectionStatus::Calibrating { progress }
-                        }
-                        CalibrationStatus::Ready => ConnectionStatus::Connected,
-                    };
-                    state.update_snapshot(|s| {
-                        s.orientation = res.orientation;
-                        s.status = conn_status;
-                        s.device_name = Some(device_name.to_string());
-                        if any_cal_finished {
-                            s.calibration_generation = s.calibration_generation.wrapping_add(1);
-                        }
-                    });
                 }
 
                 if let Some(err) = drain_err {
@@ -791,5 +849,43 @@ mod tests {
 
         assert!(parse_spi_flash_reply(&pkt, 0x8026, 24).is_none());
         assert!(parse_spi_flash_reply(&pkt, 0x6020, 26).is_none());
+    }
+
+    #[test]
+    fn drained_batch_distributes_dt_evenly_without_losing_trailing_packets() {
+        let t0 = Instant::now();
+        let mut proc = ImuProcessor::new();
+        let t_start = finish_stationary_calibration(&mut proc, t0);
+
+        let zero_pkt = [RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 0],
+        }; 3];
+        let active_pkt = [RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 1929], // 135 deg/s; 2 of 3 packets active => 90 deg/s average
+        }; 3];
+        let batch = [zero_pkt, active_pkt, active_pkt];
+
+        let mut total_dt = 0.0_f32;
+        let mut last_q = Quat::IDENTITY;
+        for i in 1..=200 {
+            let now = t_start + Duration::from_millis(i * 5);
+            let out = process_imu_packet_batch(&mut proc, &batch, 0.005, now)
+                .expect("non-empty batch should return outcome");
+            assert_eq!(out.dup_count, 3);
+            total_dt += out.total_integrated_dt;
+            last_q = out.latest.result.orientation;
+        }
+
+        assert!(
+            total_dt <= 1.001,
+            "batch integrated dt must not exceed wall clock: {total_dt}"
+        );
+        let (_, _, yaw_deg) = quat_pitch_roll_yaw_deg(last_q);
+        assert!(
+            (yaw_deg - 90.0).abs() < 1.0,
+            "expected ~90 deg yaw with evenly distributed drained dt, got {yaw_deg}"
+        );
     }
 }
