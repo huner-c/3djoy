@@ -38,8 +38,8 @@ pub struct HintText;
 #[derive(Resource)]
 pub struct LightbarMaterialHandle(pub Handle<StandardMaterial>);
 
-/// Loads a Turkish-capable Windows system font into Bevy assets when available,
-/// falling back cleanly to Bevy's built-in font.
+/// Loads a clean Windows system UI font into Bevy assets when available,
+/// falling back to Bevy's built-in font.
 fn load_hud_font(fonts: &mut Assets<Font>) -> FontSource {
     let candidates = [
         r"C:\Windows\Fonts\segoeui.ttf",
@@ -454,7 +454,7 @@ fn setup_hud(commands: &mut Commands, hud_font: FontSource) {
             ));
             parent.spawn((
                 StatusText,
-                Text::new("Switch modunda kol bekleniyor..."),
+                Text::new("Waiting for Switch controller..."),
                 TextFont {
                     font: hud_font.clone(),
                     font_size: FontSize::Px(15.0),
@@ -467,7 +467,7 @@ fn setup_hud(commands: &mut Commands, hud_font: FontSource) {
     // Bottom-left keyboard shortcuts hint
     commands.spawn((
         HintText,
-        Text::new("[Space] Sıfırla  •  [C] Kalibre Et  •  [M] Yön Çevir"),
+        Text::new("[Space] Recenter  •  [C] Calibrate  •  [M] Flip View"),
         TextFont {
             font: hud_font,
             font_size: FontSize::Px(13.5),
@@ -501,9 +501,9 @@ pub fn handle_keyboard_input(
     if keys.just_pressed(KeyCode::KeyM) {
         view.flipped = !view.flipped;
         hint_text.0 = if view.flipped {
-            "[Space] Sıfırla  •  [C] Kalibre Et  •  [M] Yön Çevir (Ters)".to_string()
+            "[Space] Recenter  •  [C] Calibrate  •  [M] Flip View (Flipped)".to_string()
         } else {
-            "[Space] Sıfırla  •  [C] Kalibre Et  •  [M] Yön Çevir".to_string()
+            "[Space] Recenter  •  [C] Calibrate  •  [M] Flip View".to_string()
         };
     }
 }
@@ -546,7 +546,7 @@ pub fn update_gamepad_pose_and_hud(
             gamepad.translation = gamepad.translation.lerp(Vec3::new(0.0, bob_y, 0.0), pos_alpha);
             gamepad.rotation = gamepad.rotation.slerp(idle_rot, rot_alpha);
 
-            status_text.0 = "Switch modunda kol bekleniyor...".to_string();
+            status_text.0 = "Waiting for Switch controller...".to_string();
             status_dot.0 = Color::srgb(0.66, 0.33, 0.97);
             let pulse = 0.55 + 0.45 * (elapsed * 1.8).sin();
             LinearRgba::new(1.4 * pulse, 0.4 * pulse, 2.8 * pulse, 1.0)
@@ -558,12 +558,11 @@ pub fn update_gamepad_pose_and_hud(
             }
 
             let target = apply_recenter_and_flip(snap.orientation, view.recenter_offset, view.flipped);
-            let alpha = 1.0 - (-28.0 * dt).exp();
-            gamepad.translation = gamepad.translation.lerp(Vec3::ZERO, 1.0 - (-8.0 * dt).exp());
-            gamepad.rotation = gamepad.rotation.slerp(target, alpha);
+            gamepad.translation = Vec3::ZERO;
+            gamepad.rotation = target;
 
             let pct = (progress * 100.0).round() as u32;
-            status_text.0 = format!("Kalibre ediliyor... ({pct}%)");
+            status_text.0 = format!("Calibrating... ({pct}%)");
             status_dot.0 = Color::srgb(1.0, 0.72, 0.16);
             let pulse = 0.65 + 0.35 * (elapsed * 6.0).sin();
             LinearRgba::new(4.2 * pulse, 2.4 * pulse, 0.3, 1.0)
@@ -575,13 +574,12 @@ pub fn update_gamepad_pose_and_hud(
             }
 
             let target = apply_recenter_and_flip(snap.orientation, view.recenter_offset, view.flipped);
-            let alpha = 1.0 - (-36.0 * dt).exp();
-            gamepad.translation = gamepad.translation.lerp(Vec3::ZERO, 1.0 - (-10.0 * dt).exp());
-            gamepad.rotation = gamepad.rotation.slerp(target, alpha);
+            gamepad.translation = Vec3::ZERO;
+            gamepad.rotation = target;
 
             status_text.0 = match &snap.device_name {
-                Some(name) => format!("Bağlı  •  {name}"),
-                None => "Bağlı".to_string(),
+                Some(name) => format!("Connected  •  {name}"),
+                None => "Connected".to_string(),
             };
             status_dot.0 = Color::srgb(0.0, 0.94, 1.0);
             LinearRgba::new(0.0, 3.8, 5.5, 1.0)

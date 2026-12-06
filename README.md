@@ -1,54 +1,64 @@
-# joy3d — Fütüristik 3D Switch Pro Gyro Görselleştirici
+# joy3d — Futuristic 3D Switch Pro Gyro Visualizer
 
-Windows üzerinde çalışan, Nintendo Switch Input modundaki bir gamepadi (örneğin **MOJHON Storm** — 2.4GHz USB alıcı veya USB-C kablo bağlantısı) doğrudan Windows HID üzerinden okuyup eldeki hareketleri gerçek zamanlı olarak fütüristik bir 3D sahnede gösteren Rust masaüstü uygulaması.
+A lightweight Windows desktop application in Rust that reads a gamepad running in Nintendo Switch Input mode (such as the **MOJHON Storm** over 2.4GHz USB dongle or USB-C cable) directly via Windows HID and visualizes its real-time 3D orientation in a futuristic Bevy scene.
 
-## Gereksinimler
+## Highlights
+
+- **Zero External Build Dependencies:** Pure-Rust `hidapi` (`windows-native` backend) — no CMake or extra DLLs required.
+- **Zero-Latency Tracking & Rendering:** Direct orientation updates without artificial slerp smoothing, paired with `PresentMode::AutoNoVsync`.
+- **Switch Pro HID & SPI Calibration:** Sends the `0x80` USB handshake and `0x01` subcommand init sequence, reads SPI user (`0x8026`) / factory (`0x6020`) IMU calibration when available (with standard fallback), and recovers cleanly on hot-plug/sleep.
+- **6-Axis Sensor Fusion:** Madgwick AHRS filter with gravity gating (ignores linear acceleration spikes during rapid shakes) and 1-second stationary gyro bias calibration.
+- **Futuristic 3D Scene:** Stylized primitive-built gamepad with dark metallic PBR materials, HDR + Bloom neon accents, holographic reference grid/gizmos, idle floating animation, and a minimalist HUD.
+
+## Requirements
 
 - Windows 10 / 11
-- Güncel Rust araç zinciri (`rustc` + `cargo`, `x86_64-pc-windows-msvc`)
-- Harici CMake veya ek DLL kurulumu gerekmez (`hidapi` `windows-native` arka ucu kullanılır).
+- Rust toolchain (`rustc` + `cargo`, `x86_64-pc-windows-msvc`)
 
-## Derleme ve Çalıştırma
+## Build & Run
 
-Doğrudan release modunda çalıştırmak için:
+Run directly in release mode:
 
 ```powershell
 cargo run --release
 ```
 
-Veya sadece release ikili dosyasını derlemek için:
+Or build the standalone release executable:
 
 ```powershell
 cargo build --release
 .\target\release\joy3d.exe
 ```
 
-### Özel VID / PID, Gyro Ölçeği ve Tanı Modu
+### CLI Options
 
-Varsayılan olarak Nintendo Switch Pro Controller kimliği (`VID=0x057E`, `PID=0x2009`) aranır. Bu cihaz bulunamazsa bağlı HID oyun kumandalarının `VID`, `PID` ve ürün adları konsola yazdırılır. Farklı bir cihaz kimliği, jiroskop hassasiyet çarpanı veya saniyelik tanı çıktısı için:
+By default, `joy3d` looks for the Nintendo Switch Pro Controller (`VID=0x057E`, `PID=0x2009`). If it is not found, connected HID gamepads with their `VID`, `PID`, and product names are printed to the console.
 
 ```powershell
 cargo run --release -- --vid 0x057E --pid 0x2009 --gyro-scale 1.0 --debug
 ```
 
-- `--gyro-scale <f32>`: Jiroskop hassasiyet çarpanı (varsayılan `1.0`).
-- `--debug`: Saniyede bir konsola paket hızı (`pkt/s`), kare tekrar durumu (`unique`/`dup`), ivmeölçer büyüklüğü/eğimi ve Madgwick çıktı açılarını yazdırır.
+- `--vid <hex>`: Target USB Vendor ID (default `0x057E`).
+- `--pid <hex>`: Target USB Product ID (default `0x2009`).
+- `--gyro-scale <f32>`: Gyroscope sensitivity multiplier applied on top of SPI/default scaling (default `1.0`).
+- `--debug`: Prints calibration source, effective gyro scale, live HID packet rate (`pkt/s`, `unique`/`dup`), accelerometer magnitude/tilt, and Madgwick Euler angles once per second.
+- `-h`, `--help`: Show CLI help.
 
-## Klavye Kısayolları
+## Keyboard Shortcuts
 
-| Tuş | İşlev |
+| Key | Action |
 | --- | --- |
-| `Space` veya `R` | Kolun mevcut duruşunu nötr/ileri yön olarak sıfırlar (recenter) |
-| `C` | ~1 saniyelik durağan jiroskop bias kalibrasyonu başlatır (kolu düz bir yüzeye bırakın) |
-| `M` | Ekran bakış yönünü 180° ters çevirir (ayna modu) |
+| `Space` or `R` | Recenter current controller orientation as neutral forward |
+| `C` | Start a ~1 second stationary gyro bias calibration (rest controller flat) |
+| `M` | Flip display view 180° (mirror mode) |
 
-## Windows & Steam Input Uyarısı
+## Windows & Steam Input Note
 
-Windows'ta **Steam** arka planda açıksa, Steam Input Nintendo Switch Pro Controller HID cihazını devralabilir ve uygulamanın IMU verilerini almasını engelleyebilir. Kol bağlı olduğu halde uygulama veri okuyamazsa:
+If **Steam** is running on Windows, Steam Input may take exclusive control of Nintendo Switch Pro HID devices and prevent `joy3d` from receiving IMU reports. If the controller is connected but no motion data arrives:
 
-1. Steam'i tamamen kapatın **veya**
-2. Steam Ayarları → Kontrolcü bölümünden *Switch Pro Yapılandırma Desteği*'ni devre dışı bırakın.
+1. Quit Steam completely, **or**
+2. Disable *Switch Pro Configuration Support* in Steam Settings → Controller.
 
-## Eksen Eşleme Notu
+## Axis Mapping
 
-Kolunuzun fiziksel hareketi ile 3D sahnedeki yönelim arasında eksen veya işaret farkı görürseniz, [`src/imu.rs`](src/imu.rs) içindeki `map_switch_imu_to_bevy` fonksiyonunu tek noktadan kolayca düzenleyebilirsiniz.
+If your controller's IMU mounting differs in orientation or sign, you can adjust `map_switch_imu_to_bevy` in [`src/imu.rs`](src/imu.rs) in one place.

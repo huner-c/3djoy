@@ -5,7 +5,7 @@ mod scene;
 use std::process;
 
 use bevy::prelude::*;
-use bevy::window::WindowTheme;
+use bevy::window::{PresentMode, WindowTheme};
 
 use crate::hid_switch::{DEFAULT_PID, DEFAULT_VID, HidConfig, spawn_hid_thread};
 use crate::scene::{
@@ -26,16 +26,16 @@ fn parse_hex_u16(raw: &str) -> Result<u16, String> {
         .unwrap_or(raw.trim());
 
     u16::from_str_radix(trimmed, 16)
-        .map_err(|_| format!("Geçersiz hex değer: '{raw}' (örnek: 0x057E veya 057E)"))
+        .map_err(|_| format!("Invalid hex value: '{raw}' (example: 0x057E or 057E)"))
 }
 
 fn parse_positive_f32(raw: &str, flag: &str) -> Result<f32, String> {
     let val: f32 = raw
         .trim()
         .parse()
-        .map_err(|_| format!("{flag} için geçersiz sayısal değer: '{raw}' (örnek: 1.0)"))?;
+        .map_err(|_| format!("Invalid numeric value for {flag}: '{raw}' (example: 1.0)"))?;
     if !val.is_finite() || val <= 0.0 {
-        return Err(format!("{flag} sıfırdan büyük sonlu bir sayı olmalıdır: '{raw}'"));
+        return Err(format!("{flag} must be a finite number greater than 0: '{raw}'"));
     }
     Ok(val)
 }
@@ -55,19 +55,19 @@ where
             "--vid" => {
                 let val = iter
                     .next()
-                    .ok_or_else(|| "--vid parametresi bir hex değer gerektirir".to_string())?;
+                    .ok_or_else(|| "--vid requires a hex value".to_string())?;
                 config.vid = parse_hex_u16(&val)?;
             }
             "--pid" => {
                 let val = iter
                     .next()
-                    .ok_or_else(|| "--pid parametresi bir hex değer gerektirir".to_string())?;
+                    .ok_or_else(|| "--pid requires a hex value".to_string())?;
                 config.pid = parse_hex_u16(&val)?;
             }
             "--gyro-scale" => {
                 let val = iter
                     .next()
-                    .ok_or_else(|| "--gyro-scale parametresi bir sayısal değer gerektirir".to_string())?;
+                    .ok_or_else(|| "--gyro-scale requires a numeric value".to_string())?;
                 config.gyro_scale = parse_positive_f32(&val, "--gyro-scale")?;
             }
             _ if arg.starts_with("--vid=") => {
@@ -84,7 +84,7 @@ where
             }
             other => {
                 return Err(format!(
-                    "Bilinmeyen parametre: '{other}'. Yardım için --help kullanın."
+                    "Unknown argument: '{other}'. Run with --help for usage."
                 ));
             }
         }
@@ -95,19 +95,19 @@ where
 
 fn print_help() {
     println!(
-        "joy3d — Fütüristik 3D Switch Pro Gyro Görselleştirici\n\n\
-         KULLANIM:\n  \
-           joy3d [SEÇENEKLER]\n\n\
-         SEÇENEKLER:\n  \
-           --vid <hex>          Hedef USB Vendor ID (varsayılan: 0x{DEFAULT_VID:04X})\n  \
-           --pid <hex>          Hedef USB Product ID (varsayılan: 0x{DEFAULT_PID:04X})\n  \
-           --gyro-scale <f32>   Jiroskop hassasiyet çarpanı (varsayılan: 1.0)\n  \
-           --debug              Saniyede bir HID paket hızı ve açı tanı çıktısı yazdırır\n  \
-           -h, --help           Bu yardım mesajını gösterir\n\n\
-         KISAYOLLAR:\n  \
-           Space / R            Mevcut duruşu nötr merkez olarak sıfırla\n  \
-           C                    ~1 saniyelik durağan jiroskop bias kalibrasyonu başlat\n  \
-           M                    Ekran bakış yönünü ters çevir (ayna)"
+        "joy3d — Futuristic 3D Switch Pro Gyro Visualizer\n\n\
+         USAGE:\n  \
+           joy3d [OPTIONS]\n\n\
+         OPTIONS:\n  \
+           --vid <hex>          Target USB Vendor ID (default: 0x{DEFAULT_VID:04X})\n  \
+           --pid <hex>          Target USB Product ID (default: 0x{DEFAULT_PID:04X})\n  \
+           --gyro-scale <f32>   Gyroscope sensitivity multiplier (default: 1.0)\n  \
+           --debug              Print HID packet rate and angle diagnostics once per second\n  \
+           -h, --help           Show this help message\n\n\
+         SHORTCUTS:\n  \
+           Space / R            Recenter current pose as neutral forward\n  \
+           C                    Start ~1s stationary gyro bias calibration\n  \
+           M                    Flip view 180 degrees (mirror)"
     );
 }
 
@@ -119,7 +119,7 @@ fn main() {
         }
         Ok(CliAction::Run(cfg)) => cfg,
         Err(err) => {
-            eprintln!("Hata: {err}");
+            eprintln!("Error: {err}");
             process::exit(2);
         }
     };
@@ -131,6 +131,7 @@ fn main() {
             primary_window: Some(Window {
                 title: "3D Gyro Visualizer — Switch Pro".into(),
                 resolution: (1280, 720).into(),
+                present_mode: PresentMode::AutoNoVsync,
                 window_theme: Some(WindowTheme::Dark),
                 ..default()
             }),

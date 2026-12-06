@@ -7,8 +7,8 @@ use bevy::math::Quat;
 use hidapi::{DeviceInfo, HidApi, HidDevice, HidResult};
 
 use crate::imu::{
-    CalibrationStatus, ImuProcessor, ImuStepResult, RawImuFrame, accel_pitch_roll_deg,
-    quat_pitch_roll_yaw_deg,
+    CalibrationSource, CalibrationStatus, ImuCalibration, ImuProcessor, ImuStepResult, RawImuFrame,
+    accel_pitch_roll_deg, quat_pitch_roll_yaw_deg,
 };
 
 /// Default Nintendo Switch Pro Controller USB Vendor ID.
@@ -19,10 +19,17 @@ pub const DEFAULT_PID: u16 = 0x2009;
 
 const REPORT_ID_USB_HANDSHAKE: u8 = 0x80;
 const REPORT_ID_SUBCOMMAND: u8 = 0x01;
+const REPORT_ID_SUBCMD_REPLY: u8 = 0x21;
 const REPORT_ID_STANDARD_FULL: u8 = 0x30;
 
 const SUBCMD_SET_INPUT_MODE: u8 = 0x03;
+const SUBCMD_SPI_FLASH_READ: u8 = 0x10;
 const SUBCMD_ENABLE_IMU: u8 = 0x40;
+
+const SPI_ADDR_FACTORY_IMU_CAL: u32 = 0x6020;
+const SPI_ADDR_USER_IMU_CAL: u32 = 0x8026;
+const SPI_FACTORY_CAL_LEN: u8 = 24;
+const SPI_USER_CAL_LEN: u8 = 26;
 
 const READ_TIMEOUT_MS: i32 = 100;
 const IDLE_TIMEOUT_LIMIT: u32 = 25;
@@ -168,7 +175,7 @@ fn hid_worker_loop(config: HidConfig, state: Arc<SharedImuState>) {
     let mut api = match HidApi::new() {
         Ok(api) => api,
         Err(err) => {
-            eprintln!("[HID] HidApi başlatılamadı: {err}");
+            eprintln!("[HID] Failed to initialize HidApi: {err}");
             return;
         }
     };
@@ -177,7 +184,7 @@ fn hid_worker_loop(config: HidConfig, state: Arc<SharedImuState>) {
 
     while !state.shutdown.load(Ordering::Acquire) {
         if let Err(err) = api.refresh_devices() {
-            eprintln!("[HID] Cihaz listesi yenilenemedi: {err}");
+            eprintln!("[HID] Failed to refresh HID device list: {err}");
             thread::sleep(Duration::from_millis(RECONNECT_RETRY_MS));
             continue;
         }
@@ -186,18 +193,22 @@ fn hid_worker_loop(config: HidConfig, state: Arc<SharedImuState>) {
             Some((device, device_name)) => {
                 printed_diagnostics = false;
                 println!(
-                    "[HID] Cihaz açıldı: {device_name} (VID=0x{:04X}, PID=0x{:04X})",
+                    "[HID] Device opened: {device_name} (VID=0x{:04X}, PID=0x{:04X})",
                     config.vid, config.pid
                 );
 
-                if let Err(err) = initialize_switch_pro_usb(&device) {
-                    eprintln!("[HID] Başlatma dizisi başarısız: {err}");
-                    state.set_disconnected();
-                    thread::sleep(Duration::from_millis(RECONNECT_RETRY_MS));
-                    continue;
-                }
+                let mut counter = match initialize_switch_pro_usb(&device) {
+                    Ok(next_counter) => next_counter,
+                    Err(err) => {
+                        eprintln!("[HID] Initialization sequence failed: {err}");
+                        state.set_disconnected();
+                        thread::sleep(Duration::from_millis(RECONNECT_RETRY_MS));
+                        continue;
+                    }
+                };
 
-                run_connected_session(&device, &device_name, config, &state);
+                let calibration = read_imu_calibration(&device, &mut counter);
+                run_connected_session(&device, &device_name, calibration, config, &state);
                 state.set_disconnected();
             }
             None => {
@@ -242,7 +253,7 @@ fn open_target_controller(api: &HidApi, config: HidConfig) -> Option<(HidDevice,
             }
             Err(err) => {
                 eprintln!(
-                    "[HID] Aday cihaz açılamadı (interface={}, usage_page=0x{:04X}, usage=0x{:04X}): {err}",
+                    "[HID] Failed to open candidate device (interface={}, usage_page=0x{:04X}, usage=0x{:04X}): {err}",
                     dev.interface_number(),
                     dev.usage_page(),
                     dev.usage()
@@ -256,7 +267,7 @@ fn open_target_controller(api: &HidApi, config: HidConfig) -> Option<(HidDevice,
 
 fn print_diagnostic_devices(api: &HidApi, config: HidConfig) {
     println!(
-        "[HID] Hedef cihaz bulunamadı (VID=0x{:04X}, PID=0x{:04X}).",
+        "[HID] Target device not found (VID=0x{:04X}, PID=0x{:04X}).",
         config.vid, config.pid
     );
 
@@ -274,11 +285,11 @@ fn print_diagnostic_devices(api: &HidApi, config: HidConfig) {
     };
 
     if list_to_show.is_empty() {
-        println!("[HID] Bağlı HID oyun kumandası bulunamadı. Bağlantı bekleniyor...");
+        println!("[HID] No connected HID gamepads detected. Waiting for connection...");
     } else {
-        println!("[HID] Tespit edilen HID cihazları:");
+        println!("[HID] Detected HID devices:");
         for dev in list_to_show {
-            let name = dev.product_string().unwrap_or("<İsimsiz Cihaz>");
+            let name = dev.product_string().unwrap_or("<Unnamed Device>");
             println!(
                 "  - VID=0x{:04X}  PID=0x{:04X}  [if={}]  {}",
                 dev.vendor_id(),
@@ -290,11 +301,11 @@ fn print_diagnostic_devices(api: &HidApi, config: HidConfig) {
     }
 
     println!(
-        "[HID] Farklı bir VID/PID kullanmak için: --vid 0xXXXX --pid 0xYYYY ile başlatabilirsiniz."
+        "[HID] To select a different VID/PID, launch with: --vid 0xXXXX --pid 0xYYYY"
     );
 }
 
-fn initialize_switch_pro_usb(device: &HidDevice) -> HidResult<()> {
+fn initialize_switch_pro_usb(device: &HidDevice) -> HidResult<u8> {
     // 1. USB / 2.4GHz handshake sequence (0x80 report ID)
     let handshakes: [[u8; 2]; 4] = [
         [REPORT_ID_USB_HANDSHAKE, 0x02], // Handshake
@@ -316,7 +327,7 @@ fn initialize_switch_pro_usb(device: &HidDevice) -> HidResult<()> {
     send_subcommand(device, &mut counter, SUBCMD_ENABLE_IMU, 0x01)?;
     send_subcommand(device, &mut counter, SUBCMD_SET_INPUT_MODE, REPORT_ID_STANDARD_FULL)?;
 
-    Ok(())
+    Ok(counter)
 }
 
 fn send_subcommand(
@@ -339,6 +350,73 @@ fn send_subcommand(
     let mut drain = [0u8; 64];
     let _ = device.read_timeout(&mut drain, 50);
     Ok(())
+}
+
+/// Parses a Switch Pro `0x21` SPI flash read response (`subcmd = 0x10`) for the requested
+/// `(addr, len)`.
+pub fn parse_spi_flash_reply(buf: &[u8], addr: u32, len: u8) -> Option<&[u8]> {
+    let payload_end = 20 + len as usize;
+    if buf.len() < payload_end
+        || buf[0] != REPORT_ID_SUBCMD_REPLY
+        || (buf[13] & 0x80) == 0
+        || buf[14] != SUBCMD_SPI_FLASH_READ
+    {
+        return None;
+    }
+
+    let reply_addr = u32::from_le_bytes([buf[15], buf[16], buf[17], buf[18]]);
+    if reply_addr != addr || buf[19] != len {
+        return None;
+    }
+
+    Some(&buf[20..payload_end])
+}
+
+fn read_spi_flash(device: &HidDevice, counter: &mut u8, addr: u32, len: u8) -> Option<Vec<u8>> {
+    let mut pkt = [0u8; 49];
+    pkt[0] = REPORT_ID_SUBCOMMAND;
+    pkt[1] = *counter & 0x0F;
+    pkt[10] = SUBCMD_SPI_FLASH_READ;
+    pkt[11..15].copy_from_slice(&addr.to_le_bytes());
+    pkt[15] = len;
+
+    *counter = counter.wrapping_add(1) & 0x0F;
+    if device.write(&pkt).is_err() {
+        return None;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let mut buf = [0u8; 64];
+    while Instant::now() < deadline {
+        match device.read_timeout(&mut buf, 25) {
+            Ok(n) if n > 0 => {
+                if let Some(payload) = parse_spi_flash_reply(&buf[..n], addr, len) {
+                    return Some(payload.to_vec());
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    None
+}
+
+fn read_imu_calibration(device: &HidDevice, counter: &mut u8) -> ImuCalibration {
+    if let Some(user_bytes) = read_spi_flash(device, counter, SPI_ADDR_USER_IMU_CAL, SPI_USER_CAL_LEN)
+        && let Some(cal) = ImuCalibration::from_spi_user_bytes(&user_bytes)
+    {
+        return cal;
+    }
+
+    if let Some(factory_bytes) =
+        read_spi_flash(device, counter, SPI_ADDR_FACTORY_IMU_CAL, SPI_FACTORY_CAL_LEN)
+        && let Some(cal) = ImuCalibration::from_spi_bytes(&factory_bytes, CalibrationSource::SpiFactory)
+    {
+        return cal;
+    }
+
+    ImuCalibration::default()
 }
 
 /// Result of integrating one `0x30` HID packet's IMU payload.
@@ -402,10 +480,23 @@ pub fn process_imu_packet(
 fn run_connected_session(
     device: &HidDevice,
     device_name: &str,
+    calibration: ImuCalibration,
     config: HidConfig,
     state: &Arc<SharedImuState>,
 ) {
-    let mut processor = ImuProcessor::with_gyro_scale(config.gyro_scale);
+    if config.debug {
+        let eff = calibration.effective_gyro_deg_per_lsb(config.gyro_scale);
+        println!(
+            "[DEBUG] Calibration source: {} | gyro scale: [{:.5}, {:.5}, {:.5}] deg/s/LSB (multiplier={:.3})",
+            calibration.source.label(),
+            eff[0],
+            eff[1],
+            eff[2],
+            config.gyro_scale
+        );
+    }
+
+    let mut processor = ImuProcessor::with_config(calibration, config.gyro_scale);
     state.recalibrate_requested.store(false, Ordering::Release);
     state.update_snapshot(|s| {
         s.status = ConnectionStatus::Calibrating { progress: 0.0 };
@@ -433,7 +524,7 @@ fn run_connected_session(
                 // On 2.4GHz USB dongles, the receiver remains enumerated when the controller
                 // sleeps/disconnects; reset session after ~2.5s of silence so we re-handshake cleanly.
                 if idle_timeouts >= IDLE_TIMEOUT_LIMIT {
-                    println!("[HID] Veri akışı durdu; yeniden bağlantı bekleniyor...");
+                    println!("[HID] Input stream stalled; waiting to reconnect...");
                     break;
                 }
             }
@@ -492,7 +583,7 @@ fn run_connected_session(
                 }
             }
             Err(err) => {
-                eprintln!("[HID] Okuma hatası (bağlantı kesildi): {err}");
+                eprintln!("[HID] Read error (disconnected): {err}");
                 break;
             }
         }
@@ -581,18 +672,18 @@ mod tests {
         let mut proc = ImuProcessor::new();
         let t_start = finish_stationary_calibration(&mut proc, t0);
 
-        // 1475 * 0.06103 deg/s = 90.019 deg/s around Switch +Z (Bevy +Y)
+        // 1286 * (936 / 13371) deg/s = 90.023 deg/s around Switch +Z (Bevy +Y)
         let f0 = RawImuFrame {
             accel_raw: [0, 0, 4096],
-            gyro_raw: [0, 0, 1474],
+            gyro_raw: [0, 0, 1285],
         };
         let f1 = RawImuFrame {
             accel_raw: [0, 0, 4096],
-            gyro_raw: [0, 0, 1475],
+            gyro_raw: [0, 0, 1286],
         };
         let f2 = RawImuFrame {
             accel_raw: [0, 0, 4096],
-            gyro_raw: [0, 0, 1476],
+            gyro_raw: [0, 0, 1287],
         };
 
         let mut total_dt = 0.0_f32;
@@ -624,7 +715,7 @@ mod tests {
 
         let dup_frame = RawImuFrame {
             accel_raw: [0, 0, 4096],
-            gyro_raw: [0, 0, 1475],
+            gyro_raw: [0, 0, 1286],
         };
 
         let mut total_dt = 0.0_f32;
@@ -646,5 +737,25 @@ mod tests {
             (yaw_deg - 90.0).abs() < 1.0,
             "expected ~90 deg yaw at 1000Hz duplicate frames, got {yaw_deg}"
         );
+    }
+
+    #[test]
+    fn parses_spi_reply_packet_0x21() {
+        let mut pkt = [0u8; 49];
+        pkt[0] = 0x21;
+        pkt[13] = 0x90; // ACK + SPI read reply flag
+        pkt[14] = 0x10; // SUBCMD_SPI_FLASH_READ
+        pkt[15..19].copy_from_slice(&0x6020_u32.to_le_bytes());
+        pkt[19] = 24;
+        pkt[20] = 0x2A;
+        pkt[43] = 0x7F;
+
+        let payload = parse_spi_flash_reply(&pkt, 0x6020, 24).expect("valid 0x21 SPI reply");
+        assert_eq!(payload.len(), 24);
+        assert_eq!(payload[0], 0x2A);
+        assert_eq!(payload[23], 0x7F);
+
+        assert!(parse_spi_flash_reply(&pkt, 0x8026, 24).is_none());
+        assert!(parse_spi_flash_reply(&pkt, 0x6020, 26).is_none());
     }
 }
