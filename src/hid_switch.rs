@@ -7,7 +7,7 @@ use bevy::math::Quat;
 use hidapi::{DeviceInfo, HidApi, HidDevice, HidResult};
 
 use crate::imu::{
-    CalibrationSource, CalibrationStatus, ImuCalibration, ImuProcessor, ImuStepResult, RawImuFrame,
+    CalibrationStatus, ImuCalibration, ImuProcessor, ImuStepResult, RawImuFrame,
     accel_pitch_roll_deg, quat_pitch_roll_yaw_deg,
 };
 
@@ -198,8 +198,8 @@ fn hid_worker_loop(config: HidConfig, state: Arc<SharedImuState>) {
                     config.vid, config.pid
                 );
 
-                let mut counter = match initialize_switch_pro_usb(&device) {
-                    Ok(next_counter) => next_counter,
+                let (counter, calibration) = match initialize_switch_pro_usb(&device) {
+                    Ok(res) => res,
                     Err(err) => {
                         eprintln!("[HID] Initialization sequence failed: {err}");
                         state.set_disconnected();
@@ -208,8 +208,7 @@ fn hid_worker_loop(config: HidConfig, state: Arc<SharedImuState>) {
                     }
                 };
 
-                let calibration = read_imu_calibration(&device, &mut counter);
-                run_connected_session(&device, &device_name, calibration, config, &state);
+                run_connected_session(&device, &device_name, counter, calibration, config, &state);
                 state.set_disconnected();
             }
             None => {
@@ -306,7 +305,7 @@ fn print_diagnostic_devices(api: &HidApi, config: HidConfig) {
     );
 }
 
-fn initialize_switch_pro_usb(device: &HidDevice) -> HidResult<u8> {
+fn initialize_switch_pro_usb(device: &HidDevice) -> HidResult<(u8, ImuCalibration)> {
     // 1. USB / 2.4GHz handshake sequence (0x80 report ID)
     let handshakes: [[u8; 2]; 4] = [
         [REPORT_ID_USB_HANDSHAKE, 0x02], // Handshake
@@ -323,12 +322,16 @@ fn initialize_switch_pro_usb(device: &HidDevice) -> HidResult<u8> {
         let _ = device.read_timeout(&mut drain, 40);
     }
 
-    // 2. Subcommands (0x01 report ID, counter + 8 zero rumble bytes + subcommand + arg)
+    // 2. Read SPI factory/user IMU calibration BEFORE enabling 0x30 full streaming
+    // (mirrors SDL3's LoadIMUCalibration ordering so 0x30 traffic doesn't collide with 0x21 replies).
     let mut counter: u8 = 0;
+    let calibration = read_imu_calibration(device, &mut counter);
+
+    // 3. Subcommands (0x01 report ID, counter + 8 zero rumble bytes + subcommand + arg)
     send_subcommand(device, &mut counter, SUBCMD_ENABLE_IMU, 0x01)?;
     send_subcommand(device, &mut counter, SUBCMD_SET_INPUT_MODE, REPORT_ID_STANDARD_FULL)?;
 
-    Ok(counter)
+    Ok((counter, calibration))
 }
 
 fn send_subcommand(
@@ -404,20 +407,111 @@ fn read_spi_flash(device: &HidDevice, counter: &mut u8, addr: u32, len: u8) -> O
 }
 
 fn read_imu_calibration(device: &HidDevice, counter: &mut u8) -> ImuCalibration {
-    if let Some(user_bytes) = read_spi_flash(device, counter, SPI_ADDR_USER_IMU_CAL, SPI_USER_CAL_LEN)
-        && let Some(cal) = ImuCalibration::from_spi_user_bytes(&user_bytes)
+    let factory_bytes =
+        read_spi_flash(device, counter, SPI_ADDR_FACTORY_IMU_CAL, SPI_FACTORY_CAL_LEN);
+    let user_bytes = read_spi_flash(device, counter, SPI_ADDR_USER_IMU_CAL, SPI_USER_CAL_LEN);
+
+    if let Some(factory) = factory_bytes.as_deref()
+        && let Some(cal) = ImuCalibration::from_spi_factory_and_user(factory, user_bytes.as_deref())
     {
         return cal;
     }
 
-    if let Some(factory_bytes) =
-        read_spi_flash(device, counter, SPI_ADDR_FACTORY_IMU_CAL, SPI_FACTORY_CAL_LEN)
-        && let Some(cal) = ImuCalibration::from_spi_bytes(&factory_bytes, CalibrationSource::SpiFactory)
+    if let Some(user) = user_bytes.as_deref()
+        && let Some(cal) = ImuCalibration::from_spi_user_bytes(user)
     {
         return cal;
     }
 
     ImuCalibration::default()
+}
+
+/// Estimates the true hardware IMU packet period from sustained packet windows,
+/// filtering out Windows USB/HID scheduling jitter (inspired by SDL3 `m_ulIMUUpdateIntervalNS`).
+#[derive(Debug, Clone)]
+pub struct PacketRateEstimator {
+    last_batch_time: Option<Instant>,
+    window_start: Option<Instant>,
+    window_packets: u32,
+    estimated_pkt_dt: Option<f32>,
+}
+
+impl Default for PacketRateEstimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PacketRateEstimator {
+    const GAP_RESET_SECS: f32 = 0.05;
+    const WARMUP_PACKETS: u32 = 32;
+    const WINDOW_PACKETS: u32 = 200;
+    const MIN_PKT_DT: f32 = 0.0004; // 2500 Hz cap
+    const MAX_PKT_DT: f32 = 0.05;
+
+    pub fn new() -> Self {
+        Self {
+            last_batch_time: None,
+            window_start: None,
+            window_packets: 0,
+            estimated_pkt_dt: None,
+        }
+    }
+
+    pub fn estimated_pkt_dt_ms(&self) -> Option<f32> {
+        self.estimated_pkt_dt.map(|dt| dt * 1000.0)
+    }
+
+    /// Returns the total integration duration (`dt_total`) for a batch of `packet_count`
+    /// HID packets arriving at `now`.
+    pub fn compute_batch_dt(&mut self, packet_count: usize, now: Instant) -> f32 {
+        if packet_count == 0 {
+            return 0.0;
+        }
+
+        let Some(prev) = self.last_batch_time else {
+            self.last_batch_time = Some(now);
+            self.window_start = Some(now);
+            return 0.0;
+        };
+
+        let raw_dt = now.saturating_duration_since(prev).as_secs_f32();
+        self.last_batch_time = Some(now);
+
+        if raw_dt > Self::GAP_RESET_SECS {
+            self.window_start = Some(now);
+            self.window_packets = 0;
+            return raw_dt.min(Self::MAX_PKT_DT);
+        }
+
+        self.window_packets = self.window_packets.saturating_add(packet_count as u32);
+        let threshold = if self.estimated_pkt_dt.is_none() {
+            Self::WARMUP_PACKETS
+        } else {
+            Self::WINDOW_PACKETS
+        };
+
+        if self.window_packets >= threshold {
+            if let Some(w_start) = self.window_start {
+                let elapsed = now.saturating_duration_since(w_start).as_secs_f32();
+                if elapsed > 0.0 {
+                    let measured =
+                        (elapsed / self.window_packets as f32).clamp(Self::MIN_PKT_DT, Self::MAX_PKT_DT);
+                    self.estimated_pkt_dt = Some(match self.estimated_pkt_dt {
+                        Some(prev_est) => 0.25 * measured + 0.75 * prev_est,
+                        None => measured,
+                    });
+                }
+            }
+            self.window_start = Some(now);
+            self.window_packets = 0;
+        }
+
+        match self.estimated_pkt_dt {
+            Some(est) => (est * packet_count as f32).min(Self::MAX_PKT_DT),
+            None => raw_dt.min(Self::MAX_PKT_DT),
+        }
+    }
 }
 
 /// Result of integrating one `0x30` HID packet's IMU payload.
@@ -435,7 +529,8 @@ pub struct PacketProcessOutcome {
 ///
 /// If all 3 slots contain identical samples (common on high-polling third-party
 /// dongles), only a single frame is integrated over `dt_packet`; otherwise the 3
-/// unique samples are integrated sequentially with `dt_packet / 3.0`.
+/// unique samples are integrated in chronological order (`[2] -> [1] -> [0]`,
+/// oldest to newest, matching Switch HID specification & SDL3) with `dt_packet / 3.0`.
 pub fn process_imu_packet(
     processor: &mut ImuProcessor,
     frames: [RawImuFrame; 3],
@@ -463,7 +558,7 @@ pub fn process_imu_packet(
     let dt_per_frame = dt_clamped / 3.0;
     let mut cal_finished = false;
     let mut last_result = None;
-    for frame in frames {
+    for frame in [frames[2], frames[1], frames[0]] {
         let res = processor.process_frame_at(frame, dt_per_frame, now);
         cal_finished |= res.calibration_just_finished;
         last_result = Some(res);
@@ -539,6 +634,7 @@ pub fn process_imu_packet_batch(
 fn run_connected_session(
     device: &HidDevice,
     device_name: &str,
+    mut counter: u8,
     calibration: ImuCalibration,
     config: HidConfig,
     state: &Arc<SharedImuState>,
@@ -564,8 +660,9 @@ fn run_connected_session(
 
     let mut buf = [0u8; 64];
     let mut drained_packets: Vec<[RawImuFrame; 3]> = Vec::with_capacity(MAX_DRAIN_PACKETS + 1);
+    let mut rate_estimator = PacketRateEstimator::new();
     let mut idle_timeouts: u32 = 0;
-    let mut last_imu_packet: Option<Instant> = None;
+    let mut zero_imu_since: Option<Instant> = None;
     let mut debug_window_start = Instant::now();
     let mut debug_packet_count: u32 = 0;
     let mut debug_dup_count: u32 = 0;
@@ -616,11 +713,28 @@ fn run_connected_session(
 
                 if !drained_packets.is_empty() {
                     let now = Instant::now();
-                    let dt_total = match last_imu_packet {
-                        Some(prev) => now.saturating_duration_since(prev).as_secs_f32().min(0.05),
-                        None => 0.0,
-                    };
-                    last_imu_packet = Some(now);
+
+                    // Zero-IMU watchdog (SDL3 pattern): if IMU stops outputting nonzero samples for 3s, re-enable IMU.
+                    let all_zero = drained_packets.iter().all(|frames| {
+                        frames
+                            .iter()
+                            .all(|f| f.accel_raw == [0, 0, 0] && f.gyro_raw == [0, 0, 0])
+                    });
+                    if all_zero {
+                        let since = *zero_imu_since.get_or_insert(now);
+                        if now.saturating_duration_since(since) >= Duration::from_secs(3) {
+                            println!("[HID] Zero IMU samples detected; re-enabling IMU...");
+                            if send_subcommand(device, &mut counter, SUBCMD_ENABLE_IMU, 0x01).is_err()
+                            {
+                                break;
+                            }
+                            zero_imu_since = None;
+                        }
+                    } else {
+                        zero_imu_since = None;
+                    }
+
+                    let dt_total = rate_estimator.compute_batch_dt(drained_packets.len(), now);
 
                     if let Some(batch) =
                         process_imu_packet_batch(&mut processor, &drained_packets, dt_total, now)
@@ -654,12 +768,18 @@ fn run_connected_session(
                                 } else {
                                     "unique"
                                 };
+                                let dt_ms = rate_estimator
+                                    .estimated_pkt_dt_ms()
+                                    .unwrap_or_else(|| 1000.0 / pkt_rate.max(1.0));
                                 let accel_mag = res.accel_bevy.length();
                                 let (accel_pitch, accel_roll) =
                                     accel_pitch_roll_deg(res.accel_bevy);
                                 let (pitch, roll, yaw) = quat_pitch_roll_yaw_deg(res.orientation);
+                                let bias = res.gyro_bias_deg_s;
+                                let zupt = if res.zupt_active { "ON" } else { "off" };
                                 println!(
-                                    "[DEBUG] {pkt_rate:.1} pkt/s ({frame_kind}) | |a|={accel_mag:.2}g accel(pitch={accel_pitch:+.1}°, roll={accel_roll:+.1}°) | mahony(pitch={pitch:+.1}°, roll={roll:+.1}°, yaw={yaw:+.1}°)"
+                                    "[DEBUG] {pkt_rate:.1} pkt/s ({frame_kind}, dt={dt_ms:.2}ms) | |a|={accel_mag:.2}g accel(p={accel_pitch:+.1}°, r={accel_roll:+.1}°) | mahony(p={pitch:+.1}°, r={roll:+.1}°, y={yaw:+.1}°) | bias=({:+.2},{:+.2},{:+.2})°/s zupt={zupt}",
+                                    bias.x, bias.y, bias.z
                                 );
                                 debug_window_start = now;
                                 debug_packet_count = 0;
@@ -886,6 +1006,106 @@ mod tests {
         assert!(
             (yaw_deg - 90.0).abs() < 1.0,
             "expected ~90 deg yaw with evenly distributed drained dt, got {yaw_deg}"
+        );
+    }
+
+    #[test]
+    fn chronological_order_processes_oldest_frame_2_to_newest_frame_0() {
+        let t0 = Instant::now();
+        let mut proc = ImuProcessor::new();
+        let t_start = finish_stationary_calibration(&mut proc, t0);
+
+        // Switch 0x30 places newest at [0] and oldest at [2]
+        let newest_tilted = RawImuFrame {
+            accel_raw: [0, -2896, 2896], // tilted in Switch +Y -> Bevy +X
+            gyro_raw: [0, 0, 0],
+        };
+        let middle = RawImuFrame {
+            accel_raw: [0, -1000, 3972],
+            gyro_raw: [0, 0, 0],
+        };
+        let oldest_flat = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 0],
+        };
+
+        let out = process_imu_packet(
+            &mut proc,
+            [newest_tilted, middle, oldest_flat],
+            0.006,
+            t_start + Duration::from_millis(6),
+        );
+        assert!(!out.is_duplicate_frames);
+        // The returned result must correspond to the newest sample (`frames[0]`), NOT `frames[2]`.
+        assert!(
+            out.result.accel_bevy.x > 0.5,
+            "expected newest frame[0] accel_bevy.x > 0.5, got {:?}",
+            out.result.accel_bevy
+        );
+    }
+
+    #[test]
+    fn packet_rate_estimator_filters_usb_jitter_for_accurate_90_deg() {
+        let t0 = Instant::now();
+        let mut proc = ImuProcessor::new();
+        let mut est = PacketRateEstimator::new();
+
+        let flat = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 0],
+        };
+        let turn_90_dps = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 1286], // ~90.02 deg/s
+        };
+
+        // 1.0s warmup + calibration at 500 Hz (2ms nominal) with heavy +/-1.4ms OS arrival jitter
+        proc.start_calibration_at(t0);
+        for i in 0..=500 {
+            let jitter_us: i64 = if i == 0 || i == 500 {
+                0
+            } else if i % 2 == 0 {
+                1400
+            } else {
+                -1400
+            };
+            let arrival_us = (i as i64) * 2000 + jitter_us;
+            let now = t0 + Duration::from_micros(arrival_us.max(0) as u64);
+            let dt = est.compute_batch_dt(1, now);
+            process_imu_packet(&mut proc, [flat; 3], dt, now);
+        }
+
+        let est_ms = est
+            .estimated_pkt_dt_ms()
+            .expect("estimator should lock during warmup");
+        assert!(
+            (est_ms - 2.0).abs() < 0.05,
+            "expected ~2.00ms estimated packet period, got {est_ms}"
+        );
+
+        // 1.0s turn at 500 Hz with +/-1.4ms arrival jitter
+        let t_turn_start = t0 + Duration::from_millis(1000);
+        let mut last_q = Quat::IDENTITY;
+        for i in 1..=500 {
+            let jitter_us: i64 = if i == 500 {
+                0
+            } else if i % 2 == 0 {
+                1400
+            } else {
+                -1400
+            };
+            let arrival_us = (i as i64) * 2000 + jitter_us;
+            let now = t_turn_start + Duration::from_micros(arrival_us.max(0) as u64);
+            let dt = est.compute_batch_dt(1, now);
+            last_q = process_imu_packet(&mut proc, [turn_90_dps; 3], dt, now)
+                .result
+                .orientation;
+        }
+
+        let (_, _, yaw_deg) = quat_pitch_roll_yaw_deg(last_q);
+        assert!(
+            (yaw_deg - 90.0).abs() < 1.0,
+            "expected ~90 deg yaw under USB jitter, got {yaw_deg}"
         );
     }
 }

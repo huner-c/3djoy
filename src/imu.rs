@@ -21,14 +21,20 @@ pub const DEFAULT_KI: f32 = 0.05;
 /// Maximum deviation from 1.0g where accelerometer gravity correction is trusted.
 pub const GRAVITY_GATE_TOLERANCE_G: f32 = 0.25;
 
+/// Maximum accel delta squared (g²) allowed between consecutive packets during startup calibration.
+pub const CAL_MOTION_ACCEL_DELTA_SQ: f32 = 0.08 * 0.08;
+
+/// Maximum angular deviation (rad/s) from running mean allowed during startup calibration.
+pub const CAL_MOTION_GYRO_DEV_RAD_S: f32 = 0.25;
+
 /// Continuous stationary duration required before Zero-Velocity Update (ZUPT) adapts gyro bias.
 pub const ZUPT_HOLD_SECS: f32 = 0.5;
 
 /// Maximum unbiased gyro angular speed (rad/s) considered stationary for ZUPT.
 pub const ZUPT_GYRO_THRESHOLD_RAD_S: f32 = 0.025;
 
-/// Maximum deviation from 1.0g considered stationary for ZUPT.
-pub const ZUPT_ACCEL_TOLERANCE_G: f32 = 0.04;
+/// Maximum orientation-independent accel delta squared (g²) considered stationary for ZUPT.
+pub const ZUPT_ACCEL_DELTA_SQ: f32 = 0.035 * 0.035;
 
 /// Exponential moving average smoothing factor for live ZUPT gyro bias adaptation.
 pub const ZUPT_EMA_ALPHA: f32 = 0.005;
@@ -53,9 +59,14 @@ impl CalibrationSource {
 
 /// Per-axis IMU offset and sensitivity coefficients parsed from Switch Pro SPI flash
 /// or initialized to standard defaults.
+///
+/// Matches SDL3 (`SDL_hidapi_switch.c`): `accel_origin` is used solely to compute the
+/// accelerometer sensitivity denominator (`4.0 / (accel_sens - accel_origin)`), while
+/// runtime `accel_raw` is NOT offset-subtracted; `gyro_origin` IS subtracted from
+/// runtime `gyro_raw` before multiplying by `gyro_coeff`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImuCalibration {
-    pub accel_origin: [i16; 3],
+    pub gyro_origin: [i16; 3],
     pub accel_coeff: [f32; 3],
     pub gyro_coeff: [f32; 3],
     pub source: CalibrationSource,
@@ -64,7 +75,7 @@ pub struct ImuCalibration {
 impl Default for ImuCalibration {
     fn default() -> Self {
         Self {
-            accel_origin: [0; 3],
+            gyro_origin: [0; 3],
             accel_coeff: [ACCEL_SCALE_G; 3],
             gyro_coeff: [GYRO_SCALE_RAD_S; 3],
             source: CalibrationSource::Default,
@@ -73,26 +84,37 @@ impl Default for ImuCalibration {
 }
 
 impl ImuCalibration {
-    /// Parses 24 bytes of Switch Pro IMU SPI calibration (`accel_origin[3]`, `accel_sens[3]`,
-    /// `gyro_origin[3]`, `gyro_sens[3]` as little-endian `i16`).
-    pub fn from_spi_bytes(data: &[u8], source: CalibrationSource) -> Option<Self> {
-        if data.len() < 24 {
+    /// Parses factory SPI calibration (`0x6020`, 24 bytes) and optionally merges user SPI
+    /// origin offsets (`0x8026`, 26 bytes with `0xB2, 0xA1` magic) while preserving factory
+    /// sensitivities, matching SDL3 `LoadIMUCalibration`.
+    pub fn from_spi_factory_and_user(factory: &[u8], user: Option<&[u8]>) -> Option<Self> {
+        if factory.len() < 24 {
             return None;
         }
-        let block = &data[..24];
+        let block = &factory[..24];
         if block.iter().all(|&b| b == 0x00) || block.iter().all(|&b| b == 0xFF) {
             return None;
         }
 
-        let read_i16 = |idx: usize| -> i16 {
-            let off = idx * 2;
-            i16::from_le_bytes([block[off], block[off + 1]])
+        let read_i16 = |src: &[u8], byte_offset: usize| -> i16 {
+            i16::from_le_bytes([src[byte_offset], src[byte_offset + 1]])
         };
 
-        let accel_origin = [read_i16(0), read_i16(1), read_i16(2)];
-        let accel_sens = [read_i16(3), read_i16(4), read_i16(5)];
-        let gyro_origin = [read_i16(6), read_i16(7), read_i16(8)];
-        let gyro_sens = [read_i16(9), read_i16(10), read_i16(11)];
+        let mut accel_origin = [read_i16(block, 0), read_i16(block, 2), read_i16(block, 4)];
+        let accel_sens = [read_i16(block, 6), read_i16(block, 8), read_i16(block, 10)];
+        let mut gyro_origin = [read_i16(block, 12), read_i16(block, 14), read_i16(block, 16)];
+        let gyro_sens = [read_i16(block, 18), read_i16(block, 20), read_i16(block, 22)];
+        let mut source = CalibrationSource::SpiFactory;
+
+        if let Some(u) = user
+            && u.len() >= 26
+            && u[0] == 0xB2
+            && u[1] == 0xA1
+        {
+            accel_origin = [read_i16(u, 2), read_i16(u, 4), read_i16(u, 6)];
+            gyro_origin = [read_i16(u, 14), read_i16(u, 16), read_i16(u, 18)];
+            source = CalibrationSource::SpiUser;
+        }
 
         let mut accel_coeff = [0.0_f32; 3];
         let mut gyro_coeff = [0.0_f32; 3];
@@ -132,19 +154,21 @@ impl ImuCalibration {
         }
 
         Some(Self {
-            accel_origin,
+            gyro_origin,
             accel_coeff,
             gyro_coeff,
             source,
         })
     }
 
-    /// Parses 26 bytes of Switch Pro user IMU calibration (`0x8026`), requiring magic `0xB2, 0xA1`.
+    /// Parses a standalone 26-byte user calibration block (`0x8026`) when factory SPI is unavailable.
     pub fn from_spi_user_bytes(data: &[u8]) -> Option<Self> {
         if data.len() < 26 || data[0] != 0xB2 || data[1] != 0xA1 {
             return None;
         }
-        Self::from_spi_bytes(&data[2..26], CalibrationSource::SpiUser)
+        let mut cal = Self::from_spi_factory_and_user(&data[2..26], None)?;
+        cal.source = CalibrationSource::SpiUser;
+        Some(cal)
     }
 
     pub fn effective_gyro_deg_per_lsb(&self, gyro_scale: f32) -> [f32; 3] {
@@ -172,15 +196,21 @@ impl RawImuFrame {
         gyro_scale: f32,
     ) -> (Vec3, Vec3) {
         let accel = Vec3::new(
-            (self.accel_raw[0] as i32 - cal.accel_origin[0] as i32) as f32 * cal.accel_coeff[0],
-            (self.accel_raw[1] as i32 - cal.accel_origin[1] as i32) as f32 * cal.accel_coeff[1],
-            (self.accel_raw[2] as i32 - cal.accel_origin[2] as i32) as f32 * cal.accel_coeff[2],
+            self.accel_raw[0] as f32 * cal.accel_coeff[0],
+            self.accel_raw[1] as f32 * cal.accel_coeff[1],
+            self.accel_raw[2] as f32 * cal.accel_coeff[2],
         );
 
         let gyro = Vec3::new(
-            self.gyro_raw[0] as f32 * cal.gyro_coeff[0] * gyro_scale,
-            self.gyro_raw[1] as f32 * cal.gyro_coeff[1] * gyro_scale,
-            self.gyro_raw[2] as f32 * cal.gyro_coeff[2] * gyro_scale,
+            (self.gyro_raw[0] as i32 - cal.gyro_origin[0] as i32) as f32
+                * cal.gyro_coeff[0]
+                * gyro_scale,
+            (self.gyro_raw[1] as i32 - cal.gyro_origin[1] as i32) as f32
+                * cal.gyro_coeff[1]
+                * gyro_scale,
+            (self.gyro_raw[2] as i32 - cal.gyro_origin[2] as i32) as f32
+                * cal.gyro_coeff[2]
+                * gyro_scale,
         );
 
         (accel, gyro)
@@ -338,12 +368,14 @@ pub enum CalibrationStatus {
 pub struct ImuStepResult {
     pub orientation: Quat,
     pub accel_bevy: Vec3,
+    pub gyro_bias_deg_s: Vec3,
+    pub zupt_active: bool,
     pub status: CalibrationStatus,
     pub calibration_just_finished: bool,
 }
 
-/// Stateful IMU processor handling Switch->Bevy axis mapping, stationary gyro bias
-/// calibration (~1 s), live ZUPT drift tracking, and 6-DOF Mahony fusion.
+/// Stateful IMU processor handling Switch->Bevy axis mapping, motion-rejected stationary
+/// gyro bias calibration (~1 s), orientation-independent accel-delta ZUPT, and 6-DOF Mahony fusion.
 pub struct ImuProcessor {
     filter: MahonyFilter,
     calibration: ImuCalibration,
@@ -353,6 +385,7 @@ pub struct ImuProcessor {
     bias_samples: u32,
     calibration_start: Option<Instant>,
     stationary_secs: f32,
+    prev_accel_bevy: Option<Vec3>,
 }
 
 impl Default for ImuProcessor {
@@ -376,6 +409,7 @@ impl ImuProcessor {
             bias_samples: 0,
             calibration_start: None,
             stationary_secs: 0.0,
+            prev_accel_bevy: None,
         };
         proc.start_calibration_at(Instant::now());
         proc
@@ -390,6 +424,7 @@ impl ImuProcessor {
         self.bias_sum = Vec3::ZERO;
         self.bias_samples = 0;
         self.stationary_secs = 0.0;
+        self.prev_accel_bevy = None;
         self.calibration_start = Some(now);
     }
 
@@ -405,7 +440,35 @@ impl ImuProcessor {
         let accel_bevy = map_switch_imu_to_bevy(accel_switch);
         let gyro_bevy = map_switch_imu_to_bevy(gyro_switch);
 
+        let accel_delta_sq = match self.prev_accel_bevy {
+            Some(prev) => (accel_bevy - prev).length_squared(),
+            None => 0.0,
+        };
+        self.prev_accel_bevy = Some(accel_bevy);
+
         if let Some(start) = self.calibration_start {
+            let dev_exceeded = if self.bias_samples >= 8 {
+                let running_avg = self.bias_sum / self.bias_samples as f32;
+                (gyro_bevy - running_avg).length() > CAL_MOTION_GYRO_DEV_RAD_S
+            } else {
+                false
+            };
+
+            if accel_delta_sq > CAL_MOTION_ACCEL_DELTA_SQ || dev_exceeded {
+                self.bias_sum = Vec3::ZERO;
+                self.bias_samples = 0;
+                self.calibration_start = Some(now);
+                let orientation = self.filter.update(accel_bevy, gyro_bevy - self.gyro_bias, dt);
+                return ImuStepResult {
+                    orientation,
+                    accel_bevy,
+                    gyro_bias_deg_s: self.gyro_bias * (180.0 / PI),
+                    zupt_active: false,
+                    status: CalibrationStatus::Calibrating { progress: 0.0 },
+                    calibration_just_finished: false,
+                };
+            }
+
             self.bias_sum += gyro_bevy;
             self.bias_samples = self.bias_samples.saturating_add(1);
 
@@ -421,6 +484,8 @@ impl ImuProcessor {
                 return ImuStepResult {
                     orientation,
                     accel_bevy,
+                    gyro_bias_deg_s: self.gyro_bias * (180.0 / PI),
+                    zupt_active: false,
                     status: CalibrationStatus::Ready,
                     calibration_just_finished: true,
                 };
@@ -432,23 +497,24 @@ impl ImuProcessor {
             return ImuStepResult {
                 orientation,
                 accel_bevy,
+                gyro_bias_deg_s: self.gyro_bias * (180.0 / PI),
+                zupt_active: false,
                 status: CalibrationStatus::Calibrating { progress },
                 calibration_just_finished: false,
             };
         }
 
-        // Automatic Zero-Velocity Update (ZUPT): adapt gyro bias gently via EMA when
-        // the controller rests undisturbed for >= 0.5s.
+        // Orientation-independent Zero-Velocity Update (ZUPT): adapt gyro bias gently via
+        // EMA when gyro is quiet and consecutive accel delta is tiny for >= 0.5s.
         let mut gyro_unbiased = gyro_bevy - self.gyro_bias;
-        let accel_len = accel_bevy.length();
-        if gyro_unbiased.length() < ZUPT_GYRO_THRESHOLD_RAD_S
-            && (accel_len - 1.0).abs() < ZUPT_ACCEL_TOLERANCE_G
-        {
+        let mut zupt_active = false;
+        if gyro_unbiased.length() < ZUPT_GYRO_THRESHOLD_RAD_S && accel_delta_sq < ZUPT_ACCEL_DELTA_SQ {
             if dt > 0.0 && dt.is_finite() {
                 self.stationary_secs += dt;
                 if self.stationary_secs >= ZUPT_HOLD_SECS {
                     self.gyro_bias = self.gyro_bias.lerp(gyro_bevy, ZUPT_EMA_ALPHA);
                     gyro_unbiased = gyro_bevy - self.gyro_bias;
+                    zupt_active = true;
                 }
             }
         } else {
@@ -459,6 +525,8 @@ impl ImuProcessor {
         ImuStepResult {
             orientation,
             accel_bevy,
+            gyro_bias_deg_s: self.gyro_bias * (180.0 / PI),
+            zupt_active,
             status: CalibrationStatus::Ready,
             calibration_just_finished: false,
         }
@@ -621,23 +689,23 @@ mod tests {
 
     #[test]
     fn parses_spi_factory_and_user_calibration() {
-        let mut raw = [0u8; 24];
+        let mut factory_raw = [0u8; 24];
         let vals: [i16; 12] = [
-            10, -20, 30, // accel_origin
-            16394, 16364, 16414, // accel_sens (delta = 16384 -> 4/16384 = 1/4096)
+            -710, 0, 0, // accel_origin (Switch Pro horizontal trap!)
+            16384 - 710, 16384, 16384, // accel_sens (delta = 16384 -> 4/16384 = 1/4096)
             5, -5, 12, // gyro_origin
             13376, 13366, 13383, // gyro_sens (delta = 13371)
         ];
         for (idx, val) in vals.iter().enumerate() {
             let bytes = val.to_le_bytes();
-            raw[idx * 2] = bytes[0];
-            raw[idx * 2 + 1] = bytes[1];
+            factory_raw[idx * 2] = bytes[0];
+            factory_raw[idx * 2 + 1] = bytes[1];
         }
 
-        let factory = ImuCalibration::from_spi_bytes(&raw, CalibrationSource::SpiFactory)
+        let factory = ImuCalibration::from_spi_factory_and_user(&factory_raw, None)
             .expect("valid SPI factory calibration");
         assert_eq!(factory.source, CalibrationSource::SpiFactory);
-        assert_eq!(factory.accel_origin, [10, -20, 30]);
+        assert_eq!(factory.gyro_origin, [5, -5, 12]);
         for c in factory.accel_coeff {
             assert!((c - ACCEL_SCALE_G).abs() < 1e-7);
         }
@@ -645,17 +713,41 @@ mod tests {
             assert!((c - GYRO_SCALE_RAD_S).abs() < 1e-7);
         }
 
+        // User cal overrides origins ONLY while keeping factory sensitivities (even if user sens bytes are 0)
         let mut user_buf = [0u8; 26];
         user_buf[0] = 0xB2;
         user_buf[1] = 0xA1;
-        user_buf[2..26].copy_from_slice(&raw);
-        let user = ImuCalibration::from_spi_user_bytes(&user_buf).expect("valid user SPI cal");
-        assert_eq!(user.source, CalibrationSource::SpiUser);
+        user_buf[14..16].copy_from_slice(&25_i16.to_le_bytes()); // user gyro_origin[0]
+        user_buf[16..18].copy_from_slice(&(-15_i16).to_le_bytes()); // user gyro_origin[1]
+        user_buf[18..20].copy_from_slice(&40_i16.to_le_bytes()); // user gyro_origin[2]
+
+        let merged = ImuCalibration::from_spi_factory_and_user(&factory_raw, Some(&user_buf))
+            .expect("valid merged factory+user SPI cal");
+        assert_eq!(merged.source, CalibrationSource::SpiUser);
+        assert_eq!(merged.gyro_origin, [25, -15, 40]);
+        let expected_merged_gyro = [
+            (936.0_f32 / (13376.0 - 25.0)).to_radians(),
+            (936.0_f32 / (13366.0 - (-15.0))).to_radians(),
+            (936.0_f32 / (13383.0 - 40.0)).to_radians(),
+        ];
+        for (c, exp) in merged.gyro_coeff.iter().zip(expected_merged_gyro.iter()) {
+            assert!((c - exp).abs() < 1e-7);
+        }
+
+        // Verify runtime scaling subtracts gyro_origin but NOT accel_origin
+        let sample = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [25, -15, 40],
+        };
+        let (accel, gyro) = sample.to_scaled_vectors_with_calibration(&merged, 1.0);
+        assert!((accel.x).abs() < 1e-6);
+        assert!((accel.z - 1.0).abs() < 1e-5);
+        assert!(gyro.length() < 1e-6);
 
         user_buf[0] = 0x00;
         assert!(ImuCalibration::from_spi_user_bytes(&user_buf).is_none());
-        assert!(ImuCalibration::from_spi_bytes(&[0xFF; 24], CalibrationSource::SpiFactory).is_none());
-        assert!(ImuCalibration::from_spi_bytes(&[0x00; 24], CalibrationSource::SpiFactory).is_none());
+        assert!(ImuCalibration::from_spi_factory_and_user(&[0xFF; 24], None).is_none());
+        assert!(ImuCalibration::from_spi_factory_and_user(&[0x00; 24], None).is_none());
     }
 
     #[test]
@@ -732,6 +824,96 @@ mod tests {
         assert!(
             (proc.gyro_bias.y - expected_drift_y).abs() < 5e-4,
             "ZUPT should adapt gyro_bias.y toward {expected_drift_y}, got {}",
+            proc.gyro_bias.y
+        );
+    }
+
+    #[test]
+    fn calibration_rejects_motion_and_restarts() {
+        let t0 = Instant::now();
+        let mut proc = ImuProcessor::new();
+        proc.start_calibration_at(t0);
+
+        let quiet = RawImuFrame {
+            accel_raw: [0, 0, 4096],
+            gyro_raw: [0, 0, 30],
+        };
+        let shake = RawImuFrame {
+            accel_raw: [1200, -900, 4096],
+            gyro_raw: [0, 0, 800],
+        };
+
+        // 500ms quiet, then a sudden shake at 505ms
+        let mut now = t0;
+        for _ in 0..100 {
+            now += Duration::from_millis(5);
+            let res = proc.process_frame_at(quiet, 0.005, now);
+            assert!(!res.calibration_just_finished);
+        }
+
+        now += Duration::from_millis(5);
+        let shaken = proc.process_frame_at(shake, 0.005, now);
+        assert!(!shaken.calibration_just_finished);
+        assert_eq!(shaken.status, CalibrationStatus::Calibrating { progress: 0.0 });
+
+        // First quiet sample after shake starts the fresh 1.0s window; 600ms later must NOT finish yet
+        for _ in 0..120 {
+            now += Duration::from_millis(5);
+            let res = proc.process_frame_at(quiet, 0.005, now);
+            assert!(!res.calibration_just_finished);
+        }
+
+        // Complete the remaining 405ms quietly
+        let mut finished = false;
+        for _ in 0..90 {
+            now += Duration::from_millis(5);
+            let res = proc.process_frame_at(quiet, 0.005, now);
+            if res.calibration_just_finished {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "calibration should complete after 1s of pure stillness");
+        let expected_y = 30.0 * GYRO_SCALE_RAD_S;
+        assert!(
+            (proc.gyro_bias.y - expected_y).abs() < 1e-4,
+            "shake must not pollute gyro_bias: expected {expected_y}, got {}",
+            proc.gyro_bias.y
+        );
+    }
+
+    #[test]
+    fn zupt_works_even_at_114g_vertical_orientation() {
+        let t0 = Instant::now();
+        let mut proc = ImuProcessor::new();
+        proc.start_calibration_at(t0);
+
+        // Vertical MOJHON Storm reading |a| ≈ 1.14g (4669 / 4096 = 1.1399g)
+        let vertical_flat = RawImuFrame {
+            accel_raw: [4669, 0, 0],
+            gyro_raw: [0, 0, 0],
+        };
+        proc.process_frame_at(vertical_flat, 0.0, t0);
+        let t_ready = t0 + Duration::from_millis(1000);
+        let done = proc.process_frame_at(vertical_flat, 0.005, t_ready);
+        assert!(done.calibration_just_finished);
+
+        // Hold stationary at 1.14g with 12 counts thermal drift; accel-delta ZUPT must activate
+        let vertical_drift = RawImuFrame {
+            accel_raw: [4669, 0, 0],
+            gyro_raw: [0, 0, 12],
+        };
+        let mut now = t_ready;
+        let mut last = done;
+        for _ in 0..1200 {
+            now += Duration::from_millis(5);
+            last = proc.process_frame_at(vertical_drift, 0.005, now);
+        }
+        assert!(last.zupt_active, "accel-delta ZUPT must activate at stationary 1.14g");
+        let expected_drift_y = 12.0 * GYRO_SCALE_RAD_S;
+        assert!(
+            (proc.gyro_bias.y - expected_drift_y).abs() < 5e-4,
+            "ZUPT at 1.14g should adapt gyro_bias.y toward {expected_drift_y}, got {}",
             proc.gyro_bias.y
         );
     }
